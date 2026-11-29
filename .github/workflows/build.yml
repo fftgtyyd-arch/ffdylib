@@ -1,4 +1,4 @@
-name: build
+name: deb
 on: [push, workflow_dispatch]
 jobs:
   b:
@@ -6,7 +6,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: xcrun -sdk iphoneos clang -arch arm64 -dynamiclib -fobjc-arc -miphoneos-version-min=15.0 -framework Foundation -o FFDylib.dylib main.m
+      - run: |
+          mkdir -p layout/DEBIAN layout/var/jb/usr/lib/TweakInject
+          cp FFDylib.dylib layout/var/jb/usr/lib/TweakInject/
+          cp FFDylib.plist layout/var/jb/usr/lib/TweakInject/
+          cp control layout/DEBIAN/control
+          dpkg-deb -b layout FFDylib.deb
       - uses: actions/upload-artifact@v4
-        with:
-          name: FFDylib
-          path: FFDylib.dylib
+        with: { name: deb, path: FFDylib.deb }
