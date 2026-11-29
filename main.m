@@ -2,7 +2,13 @@
 #import <objc/runtime.h>
 #import <CommonCrypto/CommonCryptor.h>
 #import <sys/stat.h>
+#import <fcntl.h>
+#import <unistd.h>
+#import <stdio.h>
+#import <string.h>
 #import <stdarg.h>
+#import <limits.h>
+#import <pthread.h>
 
 static const char *KEY = "Yg&tc%DEuh6%Zc^8";
 static const char *IV  = "6oyZDr22E3ychjM%";
@@ -29,7 +35,7 @@ static void LOG(NSString *fmt, ...) {
 }
 
 static NSDictionary<NSString*, NSData*> *gPayloads = nil;
-static void fixPerms(NSString *p){ chmod(p.fileSystemRepresentation, 0644); }
+static pthread_mutex_t gLock = PTHREAD_MUTEX_INITIALIZER;
 
 static void loadPayloads(void) {
     NSMutableDictionary *m = [NSMutableDictionary dictionary];
@@ -44,81 +50,167 @@ static void loadPayloads(void) {
     for (NSString *k in gPayloads) LOG(@"  -> %@ (%lu bytes)", k, (unsigned long)[gPayloads[k] length]);
 }
 
-static NSData *payloadFor(NSString *path) {
+static NSData *payloadFor(const char *path) {
     if (!path || !gPayloads.count) return nil;
-    if (![path containsString:@"contentcache"]) return nil;
-    return gPayloads[path.lastPathComponent];
+    NSString *p = @(path);
+    if (![p containsString:@"contentcache"]) return nil;
+    return gPayloads[p.lastPathComponent];
+}
+static NSString *payloadPathFor(const char *path) {
+    return [payloadDir() stringByAppendingPathComponent:@(path).lastPathComponent];
 }
 
-/* ---------- write / create hooks ---------- */
-static BOOL (*oWriteAtom)(id, SEL, NSString *, BOOL);
-static BOOL nWriteAtom(id self, SEL _cmd, NSString *path, BOOL aux) {
-    NSData *p = payloadFor(path);
-    if (p) {
-        LOG(@"writeToFile %@ (%lu -> %lu)", path.lastPathComponent, (unsigned long)[(NSData*)self length], (unsigned long)p.length);
-        BOOL r = oWriteAtom(p, @selector(writeToFile:atomically:), path, aux);
-        fixPerms(path);
-        return r;
+/* ---------- fd tracking ---------- */
+#define MAXFD 128
+static int gFd[MAXFD];
+static char gFdPath[MAXFD][PATH_MAX];
+
+static void trackFd(int fd, const char *p) {
+    if (fd < 0 || fd >= MAXFD) return;
+    pthread_mutex_lock(&gLock);
+    gFd[fd] = 1;
+    strlcpy(gFdPath[fd], p, PATH_MAX);
+    pthread_mutex_unlock(&gLock);
+}
+static BOOL untrackFd(int fd, char *out) {
+    if (fd < 0 || fd >= MAXFD) return NO;
+    BOOL hit = NO;
+    pthread_mutex_lock(&gLock);
+    if (gFd[fd]) { gFd[fd] = 0; strlcpy(out, gFdPath[fd], PATH_MAX); hit = YES; }
+    pthread_mutex_unlock(&gLock);
+    return hit;
+}
+
+static void restorePath(const char *path) {
+    NSData *d = gPayloads[@(path).lastPathComponent];
+    if (!d.length) return;
+    int fd = open(path, O_WRONLY|O_CREAT|O_TRUNC, 0644);
+    if (fd < 0) return;
+    const uint8_t *b = d.bytes; size_t left = d.length;
+    while (left > 0) { ssize_t w = write(fd, b, left); if (w <= 0) break; b += w; left -= w; }
+    close(fd);
+    chmod(path, 0644);
+}
+static void restoreAsync(const char *path) {
+    NSString *p = @(path);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 50000000LL), dispatch_get_global_queue(0,0), ^{
+        restorePath(p.fileSystemRepresentation);
+    });
+}
+
+/* ---------- interpose table ---------- */
+typedef struct { const void *n; const void *o; } Tup;
+enum { I_OPEN, I_OPENAT, I_FOPEN, I_CLOSE, I_UNLINK, I_UNLINKAT, I_RENAME, I_RENAMEAT, I_REMOVE, I_STAT, I_LSTAT, I_FSTATAT, I_COUNT };
+
+static int   (*r_open)(const char *, int, ...);
+static int   (*r_openat)(int, const char *, int, ...);
+static FILE *(*r_fopen)(const char *, const char *);
+static int   (*r_close)(int);
+static int   (*r_unlink)(const char *);
+static int   (*r_unlinkat)(int, const char *, int);
+static int   (*r_rename)(const char *, const char *);
+static int   (*r_renameat)(int, const char *, int, const char *);
+static int   (*r_remove)(const char *);
+static int   (*r_stat)(const char *, struct stat *);
+static int   (*r_lstat)(const char *, struct stat *);
+static int   (*r_fstatat)(int, const char *, struct stat *, int);
+
+static int h_open(const char *p, int flags, ...) {
+    mode_t mode = 0;
+    if (flags & O_CREAT) { va_list a; va_start(a, flags); mode = (mode_t)va_arg(a, int); va_end(a); }
+    if (!payloadFor(p)) return r_open(p, flags, mode);
+    if (flags & (O_WRONLY|O_RDWR|O_CREAT|O_TRUNC|O_APPEND)) {
+        if (flags & O_EXCL) flags &= ~O_EXCL;
+        LOG(@"C open W %s", p);
+        int fd = r_open(p, flags, mode);
+        if (fd >= 0) trackFd(fd, p);
+        return fd;
     }
-    return oWriteAtom(self, _cmd, path, aux);
+    LOG(@"C open R %s", p);
+    return r_open(payloadPathFor(p).fileSystemRepresentation, flags, mode);
 }
 
-static BOOL (*oWriteOpt)(id, SEL, NSString *, NSDataWritingOptions, NSError **);
-static BOOL nWriteOpt(id self, SEL _cmd, NSString *path, NSDataWritingOptions o, NSError **e) {
-    NSData *p = payloadFor(path);
-    if (p) { LOG(@"writeToFile:opt %@", path.lastPathComponent); BOOL r = oWriteOpt(p, @selector(writeToFile:options:error:), path, o, e); fixPerms(path); return r; }
-    return oWriteOpt(self, _cmd, path, o, e);
+static int h_openat(int d, const char *p, int flags, ...) {
+    mode_t mode = 0;
+    if (flags & O_CREAT) { va_list a; va_start(a, flags); mode = (mode_t)va_arg(a, int); va_end(a); }
+    if (!payloadFor(p)) return r_openat(d, p, flags, mode);
+    if (flags & (O_WRONLY|O_RDWR|O_CREAT|O_TRUNC|O_APPEND)) {
+        if (flags & O_EXCL) flags &= ~O_EXCL;
+        LOG(@"C openat W %s", p);
+        int fd = r_openat(d, p, flags, mode);
+        if (fd >= 0) trackFd(fd, p);
+        return fd;
+    }
+    LOG(@"C openat R %s", p);
+    return r_openat(d, payloadPathFor(p).fileSystemRepresentation, flags, mode);
 }
 
-static BOOL (*oWriteURLOpt)(id, SEL, NSURL *, NSDataWritingOptions, NSError **);
-static BOOL nWriteURLOpt(id self, SEL _cmd, NSURL *u, NSDataWritingOptions o, NSError **e) {
-    NSData *p = payloadFor(u.path);
-    if (p) { LOG(@"writeToURL %@", u.lastPathComponent); BOOL r = oWriteURLOpt(p, @selector(writeToURL:options:error:), u, o, e); fixPerms(u.path); return r; }
-    return oWriteURLOpt(self, _cmd, u, o, e);
+static FILE *h_fopen(const char *p, const char *m) {
+    if (!payloadFor(p)) return r_fopen(p, m);
+    if (strpbrk(m, "wa+")) { LOG(@"C fopen W %s", p); return r_fopen(p, m); }
+    LOG(@"C fopen R %s", p);
+    return r_fopen(payloadPathFor(p).fileSystemRepresentation, m);
 }
 
-static BOOL (*oCreateFile)(id, SEL, NSString *, NSData *, NSDictionary *);
-static BOOL nCreateFile(id self, SEL _cmd, NSString *path, NSData *c, NSDictionary *a) {
-    NSData *p = payloadFor(path);
-    if (p) { LOG(@"createFileAtPath %@", path.lastPathComponent); BOOL r = oCreateFile(self, _cmd, path, p, a); fixPerms(path); return r; }
-    return oCreateFile(self, _cmd, path, c, a);
+static int h_close(int fd) {
+    char path[PATH_MAX];
+    if (untrackFd(fd, path)) { int r = r_close(fd); restoreAsync(path); return r; }
+    return r_close(fd);
 }
 
-/* ---------- read hooks ---------- */
-static id (*oInitFile)(id, SEL, NSString *);
-static id nInitFile(id self, SEL _cmd, NSString *path) {
-    NSData *p = payloadFor(path);
-    if (p) return oInitFile(self, _cmd, [payloadDir() stringByAppendingPathComponent:path.lastPathComponent]);
-    return oInitFile(self, _cmd, path);
-}
-
-static id (*oInitFileOpt)(id, SEL, NSString *, NSDataReadingOptions, NSError **);
-static id nInitFileOpt(id self, SEL _cmd, NSString *path, NSDataReadingOptions o, NSError **e) {
-    NSData *p = payloadFor(path);
-    if (p) return oInitFileOpt(self, _cmd, [payloadDir() stringByAppendingPathComponent:path.lastPathComponent], o, e);
-    return oInitFileOpt(self, _cmd, path, o, e);
-}
-
-static id (*oDataFile)(id, SEL, NSString *);
-static id nDataFile(id self, SEL _cmd, NSString *path) {
-    NSData *p = payloadFor(path);
-    if (p) return oDataFile(self, _cmd, [payloadDir() stringByAppendingPathComponent:path.lastPathComponent]);
-    return oDataFile(self, _cmd, path);
-}
-
-/* ---------- move / remove ---------- */
-static BOOL (*oMove)(id, SEL, NSString *, NSString *, NSError **);
-static BOOL nMove(id self, SEL _cmd, NSString *a, NSString *b, NSError **e) {
-    BOOL r = oMove(self, _cmd, a, b, e);
-    if (r) { NSData *p = payloadFor(b); if (p) { LOG(@"move -> %@", b.lastPathComponent); oWriteAtom(p, @selector(writeToFile:atomically:), b, YES); fixPerms(b); } }
+static int h_unlink(const char *p) {
+    int r = r_unlink(p);
+    if (payloadFor(p)) { LOG(@"C unlink %s", p); restoreAsync(p); }
     return r;
 }
-
-static BOOL (*oRemove)(id, SEL, NSString *, NSError **);
-static BOOL nRemove(id self, SEL _cmd, NSString *p, NSError **e) {
-    if ([p containsString:@"contentcache"]) LOG(@"remove %@", p.lastPathComponent);
-    return oRemove(self, _cmd, p, e);
+static int h_unlinkat(int d, const char *p, int f) {
+    int r = r_unlinkat(d, p, f);
+    if (payloadFor(p)) { LOG(@"C unlinkat %s", p); restoreAsync(p); }
+    return r;
 }
+static int h_rename(const char *a, const char *b) {
+    int r = r_rename(a, b);
+    if (payloadFor(b)) { LOG(@"C rename -> %s", b); restoreAsync(b); }
+    return r;
+}
+static int h_renameat(int da, const char *a, int db, const char *b) {
+    int r = r_renameat(da, a, db, b);
+    if (payloadFor(b)) { LOG(@"C renameat -> %s", b); restoreAsync(b); }
+    return r;
+}
+static int h_remove(const char *p) {
+    int r = r_remove(p);
+    if (payloadFor(p)) { LOG(@"C remove %s", p); restoreAsync(p); }
+    return r;
+}
+static int h_stat(const char *p, struct stat *st) {
+    if (payloadFor(p)) { LOG(@"C stat %s", p); return r_stat(payloadPathFor(p).fileSystemRepresentation, st); }
+    return r_stat(p, st);
+}
+static int h_lstat(const char *p, struct stat *st) {
+    if (payloadFor(p)) return r_lstat(payloadPathFor(p).fileSystemRepresentation, st);
+    return r_lstat(p, st);
+}
+static int h_fstatat(int d, const char *p, struct stat *st, int f) {
+    if (payloadFor(p)) return r_fstatat(d, payloadPathFor(p).fileSystemRepresentation, st, f);
+    return r_fstatat(d, p, st, f);
+}
+
+__attribute__((used, section("__DATA,__interpose")))
+static Tup gInterpose[I_COUNT] = {
+    [I_OPEN]     = { (void *)h_open,     (void *)open },
+    [I_OPENAT]   = { (void *)h_openat,   (void *)openat },
+    [I_FOPEN]    = { (void *)h_fopen,    (void *)fopen },
+    [I_CLOSE]    = { (void *)h_close,    (void *)close },
+    [I_UNLINK]   = { (void *)h_unlink,   (void *)unlink },
+    [I_UNLINKAT] = { (void *)h_unlinkat, (void *)unlinkat },
+    [I_RENAME]   = { (void *)h_rename,   (void *)rename },
+    [I_RENAMEAT] = { (void *)h_renameat, (void *)renameat },
+    [I_REMOVE]   = { (void *)h_remove,   (void *)remove },
+    [I_STAT]     = { (void *)h_stat,     (void *)stat },
+    [I_LSTAT]    = { (void *)h_lstat,    (void *)lstat },
+    [I_FSTATAT]  = { (void *)h_fstatat,  (void *)fstatat },
+};
 
 /* ---------- report cleaning ---------- */
 static NSData *aes(NSData *in, CCOperation op) {
@@ -198,16 +290,12 @@ static void nSetBody(id self, SEL _cmd, NSData *b) {
 static void enforce(void) {
     @autoreleasepool {
         if (!gPayloads.count) return;
-        NSString *dir = cacheDir();
-        [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:NULL];
         for (NSString *n in gPayloads) {
-            NSData *want = gPayloads[n];
-            NSString *p = [dir stringByAppendingPathComponent:n];
-            NSData *cur = oDataFile([NSData class], @selector(dataWithContentsOfFile:), p);
-            if (cur && cur.length == want.length && [cur isEqualToData:want]) continue;
-            LOG(@"enforce %@ %@ -> %lu", n, cur ? @(cur.length) : @"missing", (unsigned long)want.length);
-            oWriteAtom(want, @selector(writeToFile:atomically:), p, YES);
-            fixPerms(p);
+            NSString *p = [cacheDir() stringByAppendingPathComponent:n];
+            struct stat st;
+            if (stat(p.fileSystemRepresentation, &st) == 0 && (NSUInteger)st.st_size == [gPayloads[n] length]) continue;
+            LOG(@"enforce %@", n);
+            restorePath(p.fileSystemRepresentation);
         }
     }
 }
@@ -216,7 +304,7 @@ static int gTicks = 0;
 static void tick(void) {
     gTicks++;
     enforce();
-    int64_t d = (gTicks < 80) ? 250000000LL : 2000000000LL;
+    int64_t d = (gTicks < 120) ? 200000000LL : 2000000000LL;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, d), dispatch_get_global_queue(0, 0), ^{ tick(); });
 }
 
@@ -224,47 +312,24 @@ __attribute__((constructor)) static void boot(void) {
     loadPayloads();
     [[NSFileManager defaultManager] createDirectoryAtPath:payloadDir() withIntermediateDirectories:YES attributes:nil error:NULL];
 
-    Method m;
-    m = class_getInstanceMethod(objc_getClass("NSMutableURLRequest"), @selector(setHTTPBody:));
+    r_open     = (void *)gInterpose[I_OPEN].o;
+    r_openat   = (void *)gInterpose[I_OPENAT].o;
+    r_fopen    = (void *)gInterpose[I_FOPEN].o;
+    r_close    = (void *)gInterpose[I_CLOSE].o;
+    r_unlink   = (void *)gInterpose[I_UNLINK].o;
+    r_unlinkat = (void *)gInterpose[I_UNLINKAT].o;
+    r_rename   = (void *)gInterpose[I_RENAME].o;
+    r_renameat = (void *)gInterpose[I_RENAMEAT].o;
+    r_remove   = (void *)gInterpose[I_REMOVE].o;
+    r_stat     = (void *)gInterpose[I_STAT].o;
+    r_lstat    = (void *)gInterpose[I_LSTAT].o;
+    r_fstatat  = (void *)gInterpose[I_FSTATAT].o;
+
+    LOG(@"boot ok | interpose=%@", ((void *)open == (void *)h_open) ? @"ACTIVE" : @"INACTIVE");
+
+    Method m = class_getInstanceMethod(objc_getClass("NSMutableURLRequest"), @selector(setHTTPBody:));
     oSetBody = (void *)method_getImplementation(m);
     method_setImplementation(m, (IMP)nSetBody);
 
-    m = class_getInstanceMethod([NSData class], @selector(writeToFile:atomically:));
-    oWriteAtom = (void *)method_getImplementation(m);
-    method_setImplementation(m, (IMP)nWriteAtom);
-
-    m = class_getInstanceMethod([NSData class], @selector(writeToFile:options:error:));
-    oWriteOpt = (void *)method_getImplementation(m);
-    method_setImplementation(m, (IMP)nWriteOpt);
-
-    m = class_getInstanceMethod([NSData class], @selector(writeToURL:options:error:));
-    oWriteURLOpt = (void *)method_getImplementation(m);
-    method_setImplementation(m, (IMP)nWriteURLOpt);
-
-    m = class_getInstanceMethod([NSFileManager class], @selector(createFileAtPath:contents:attributes:));
-    oCreateFile = (void *)method_getImplementation(m);
-    method_setImplementation(m, (IMP)nCreateFile);
-
-    m = class_getInstanceMethod([NSFileManager class], @selector(moveItemAtPath:toPath:error:));
-    oMove = (void *)method_getImplementation(m);
-    method_setImplementation(m, (IMP)nMove);
-
-    m = class_getInstanceMethod([NSFileManager class], @selector(removeItemAtPath:error:));
-    oRemove = (void *)method_getImplementation(m);
-    method_setImplementation(m, (IMP)nRemove);
-
-    m = class_getInstanceMethod([NSData class], @selector(initWithContentsOfFile:));
-    oInitFile = (void *)method_getImplementation(m);
-    method_setImplementation(m, (IMP)nInitFile);
-
-    m = class_getInstanceMethod([NSData class], @selector(initWithContentsOfFile:options:error:));
-    oInitFileOpt = (void *)method_getImplementation(m);
-    method_setImplementation(m, (IMP)nInitFileOpt);
-
-    m = class_getClassMethod([NSData class], @selector(dataWithContentsOfFile:));
-    oDataFile = (void *)method_getImplementation(m);
-    method_setImplementation(m, (IMP)nDataFile);
-
-    LOG(@"boot ok, home=%@", home());
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 300000000LL), dispatch_get_global_queue(0, 0), ^{ tick(); });
 }
