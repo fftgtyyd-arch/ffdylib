@@ -12,6 +12,7 @@
 #import <dlfcn.h>
 #import <mach-o/dyld.h>
 #import <mach-o/loader.h>
+#import <mach-o/nlist.h>
 
 static const char *KEY = "Yg&tc%DEuh6%Zc^8";
 static const char *IV  = "6oyZDr22E3ychjM%";
@@ -40,12 +41,7 @@ static void LOG(NSString *fmt, ...) {
 static NSDictionary<NSString*, NSData*> *gPayloads = nil;
 static pthread_mutex_t gLock = PTHREAD_MUTEX_INITIALIZER;
 
-/* ---------- real function pointers ---------- */
-static void *libsys(void) {
-    static void *h = NULL;
-    if (!h) h = dlopen("/usr/lib/libSystem.B.dylib", RTLD_NOW);
-    return h;
-}
+static void *libsys(void) { static void *h = NULL; if (!h) h = dlopen("/usr/lib/libSystem.B.dylib", RTLD_NOW); return h; }
 static void *REAL(const char *s) { void *h = libsys(); return h ? dlsym(h, s) : NULL; }
 
 static int   (*r_open)(const char *, int, ...);
@@ -65,6 +61,38 @@ static int   (*r_fstatat)(int, const char *, struct stat *, int);
 
 static volatile int gHit = 0;
 
+/* ---------- symbol table lookup ---------- */
+static void *symAddr(const char *name) {
+    char want[128];
+    snprintf(want, sizeof(want), "_%s", name);
+    uint32_t cnt = _dyld_image_count();
+    for (uint32_t i = 0; i < cnt; i++) {
+        const struct mach_header_64 *mh = (const struct mach_header_64 *)_dyld_get_image_header(i);
+        if (!mh || mh->magic != MH_MAGIC_64) continue;
+        intptr_t slide = _dyld_get_image_vmaddr_slide(i);
+        const uint8_t *base = (const uint8_t *)mh;
+        const struct symtab_command *st = NULL;
+        const uint8_t *cmd = base + sizeof(struct mach_header_64);
+        for (uint32_t c = 0; c < mh->ncmds; c++) {
+            const struct load_command *lc = (const struct load_command *)cmd;
+            if (lc->cmdsize < sizeof(struct load_command)) break;
+            if (lc->cmd == LC_SYMTAB) { st = (const struct symtab_command *)lc; break; }
+            cmd += lc->cmdsize;
+        }
+        if (!st || !st->symoff || !st->stroff) continue;
+        const struct nlist_64 *nl = (const struct nlist_64 *)(base + st->symoff);
+        const char *str = (const char *)(base + st->stroff);
+        for (uint32_t s = 0; s < st->nsyms; s++) {
+            if (!nl[s].n_un.n_strx) continue;
+            if (!(nl[s].n_type & N_SECT) || !(nl[s].n_type & N_EXT)) continue;
+            if (strcmp(str + nl[s].n_un.n_strx, want) != 0) continue;
+            return (void *)(nl[s].n_value + slide);
+        }
+    }
+    return NULL;
+}
+
+/* ---------- payloads ---------- */
 static void loadPayloads(void) {
     NSMutableDictionary *m = [NSMutableDictionary dictionary];
     NSArray *names = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:payloadDir() error:NULL];
@@ -77,7 +105,6 @@ static void loadPayloads(void) {
     LOG(@"payloads=%lu", (unsigned long)gPayloads.count);
     for (NSString *k in gPayloads) LOG(@"  -> %@ (%lu bytes)", k, (unsigned long)[gPayloads[k] length]);
 }
-
 static NSData *payloadFor(const char *path) {
     if (!path || !gPayloads.count) return nil;
     NSString *p = @(path);
@@ -96,8 +123,7 @@ static char gFdPath[MAXFD][PATH_MAX];
 static void trackFd(int fd, const char *p) {
     if (fd < 0 || fd >= MAXFD) return;
     pthread_mutex_lock(&gLock);
-    gFd[fd] = 1;
-    strlcpy(gFdPath[fd], p, PATH_MAX);
+    gFd[fd] = 1; strlcpy(gFdPath[fd], p, PATH_MAX);
     pthread_mutex_unlock(&gLock);
 }
 static BOOL untrackFd(int fd, char *out) {
@@ -149,12 +175,10 @@ static int h_open_nc(const char *p, int flags, ...) {
     if (!payloadFor(p) || !r_open_nc) return r_open_nc(p, flags, mode);
     if (flags & (O_WRONLY|O_RDWR|O_CREAT|O_TRUNC|O_APPEND)) {
         if (flags & O_EXCL) flags &= ~O_EXCL;
-        LOG(@"C open$NC W %s", p);
         int fd = r_open_nc(p, flags, mode);
         if (fd >= 0) trackFd(fd, p);
         return fd;
     }
-    LOG(@"C open$NC R %s", p);
     return r_open_nc(payloadPathFor(p), flags, mode);
 }
 static int h_openat(int d, const char *p, int flags, ...) {
@@ -164,19 +188,16 @@ static int h_openat(int d, const char *p, int flags, ...) {
     if (!payloadFor(p)) return r_openat(d, p, flags, mode);
     if (flags & (O_WRONLY|O_RDWR|O_CREAT|O_TRUNC|O_APPEND)) {
         if (flags & O_EXCL) flags &= ~O_EXCL;
-        LOG(@"C openat W %s", p);
         int fd = r_openat(d, p, flags, mode);
         if (fd >= 0) trackFd(fd, p);
         return fd;
     }
-    LOG(@"C openat R %s", p);
     return r_openat(d, payloadPathFor(p), flags, mode);
 }
 static FILE *h_fopen(const char *p, const char *m) {
     gHit = 1;
     if (!payloadFor(p)) return r_fopen(p, m);
-    if (strpbrk(m, "wa+")) { LOG(@"C fopen W %s", p); return r_fopen(p, m); }
-    LOG(@"C fopen R %s", p);
+    if (strpbrk(m, "wa+")) return r_fopen(p, m);
     return r_fopen(payloadPathFor(p), m);
 }
 static int h_close(int fd) {
@@ -184,54 +205,61 @@ static int h_close(int fd) {
     if (untrackFd(fd, path)) { int r = r_close(fd); restoreAsync(path); return r; }
     return r_close(fd);
 }
-static int h_unlink(const char *p) {
-    int r = r_unlink(p);
-    if (payloadFor(p)) { LOG(@"C unlink %s", p); restoreAsync(p); }
-    return r;
-}
-static int h_unlinkat(int d, const char *p, int f) {
-    int r = r_unlinkat(d, p, f);
-    if (payloadFor(p)) { LOG(@"C unlinkat %s", p); restoreAsync(p); }
-    return r;
-}
-static int h_rename(const char *a, const char *b) {
-    int r = r_rename(a, b);
-    if (payloadFor(b)) { LOG(@"C rename -> %s", b); restoreAsync(b); }
-    return r;
-}
-static int h_renameat(int da, const char *a, int db, const char *b) {
-    int r = r_renameat(da, a, db, b);
-    if (payloadFor(b)) { LOG(@"C renameat -> %s", b); restoreAsync(b); }
-    return r;
-}
-static int h_remove(const char *p) {
-    int r = r_remove(p);
-    if (payloadFor(p)) { LOG(@"C remove %s", p); restoreAsync(p); }
-    return r;
-}
-static int h_stat(const char *p, struct stat *st) {
-    if (payloadFor(p)) return r_stat(payloadPathFor(p), st);
-    return r_stat(p, st);
-}
-static int h_lstat(const char *p, struct stat *st) {
-    if (payloadFor(p)) return r_lstat(payloadPathFor(p), st);
-    return r_lstat(p, st);
-}
-static int h_fstatat(int d, const char *p, struct stat *st, int f) {
-    if (payloadFor(p)) return r_fstatat(d, payloadPathFor(p), st, f);
-    return r_fstatat(d, p, st, f);
-}
+static int h_unlink(const char *p) { int r = r_unlink(p); if (payloadFor(p)) { LOG(@"C unlink %s", p); restoreAsync(p); } return r; }
+static int h_unlinkat(int d, const char *p, int f) { int r = r_unlinkat(d, p, f); if (payloadFor(p)) restoreAsync(p); return r; }
+static int h_rename(const char *a, const char *b) { int r = r_rename(a, b); if (payloadFor(b)) { LOG(@"C rename -> %s", b); restoreAsync(b); } return r; }
+static int h_renameat(int da, const char *a, int db, const char *b) { int r = r_renameat(da, a, db, b); if (payloadFor(b)) restoreAsync(b); return r; }
+static int h_remove(const char *p) { int r = r_remove(p); if (payloadFor(p)) restoreAsync(p); return r; }
+static int h_stat(const char *p, struct stat *st) { if (payloadFor(p)) return r_stat(payloadPathFor(p), st); return r_stat(p, st); }
+static int h_lstat(const char *p, struct stat *st) { if (payloadFor(p)) return r_lstat(payloadPathFor(p), st); return r_lstat(p, st); }
+static int h_fstatat(int d, const char *p, struct stat *st, int f) { if (payloadFor(p)) return r_fstatat(d, payloadPathFor(p), st, f); return r_fstatat(d, p, st, f); }
 
-/* ---------- dynamic interpose ---------- */
+/* ---------- interpose ---------- */
 struct dyld_interpose_tuple { const void *replacement; const void *replacee; };
 typedef void (*interpose_fn)(const struct mach_header *, const struct dyld_interpose_tuple *, size_t);
+
+static int scanPointers(const struct mach_header_64 *mh, intptr_t slide,
+                        const struct dyld_interpose_tuple *t, size_t n) {
+    int hits = 0;
+    const uint8_t *cmd = (const uint8_t *)(mh + 1);
+    for (uint32_t c = 0; c < mh->ncmds; c++) {
+        const struct segment_command_64 *sc = (const struct segment_command_64 *)cmd;
+        if (sc->cmdsize < sizeof(struct segment_command_64)) break;
+        if (sc->cmd == LC_SEGMENT_64) {
+            const struct section_64 *sec = (const struct section_64 *)(sc + 1);
+            for (uint32_t s = 0; s < sc->nsects; s++) {
+                if (strcmp(sec[s].sectname, "__la_symbol_ptr") &&
+                    strcmp(sec[s].sectname, "__got") &&
+                    strcmp(sec[s].sectname, "__auth_got")) continue;
+                uint64_t *p = (uint64_t *)(sec[s].addr + slide);
+                size_t k = sec[s].size / sizeof(uint64_t);
+                for (size_t j = 0; j < k; j++) {
+                    uint64_t v = p[j];
+                    for (size_t x = 0; x < n; x++) {
+                        uint64_t want = (uint64_t)t[x].replacement;
+                        if (v == want) { hits++; break; }
+                        if (!(v & (1ULL << 63))) {
+                            uint64_t off = (uint64_t)(want - (uint64_t)mh) & 0xFFFFFFFFFULL;
+                            if ((v & 0xFFFFFFFFFULL) == off) { hits++; break; }
+                        }
+                    }
+                }
+            }
+        }
+        cmd += sc->cmdsize;
+    }
+    return hits;
+}
 
 static void applyInterpose(void) {
     interpose_fn fn = (interpose_fn)dlsym(RTLD_DEFAULT, "dyld_dynamic_interpose");
     if (!fn) { LOG(@"dyld_dynamic_interpose MISSING"); return; }
 
     struct dyld_interpose_tuple t[16]; size_t n = 0;
-#define ADD(sym, rep, var) do { void *o = REAL(sym); if (o) { var = (void *)o; t[n].replacement = (void *)(rep); t[n].replacee = o; n++; } } while (0)
+#define ADD(sym, rep, var) do { \
+    void *o = symAddr(sym); if (!o) o = REAL(sym); \
+    if (o) { var = (void *)o; t[n].replacement = (void *)(rep); t[n].replacee = o; n++; } \
+} while (0)
     ADD("open", h_open, r_open);
     ADD("open$NOCANCEL", h_open_nc, r_open_nc);
     ADD("openat", h_openat, r_openat);
@@ -251,16 +279,16 @@ static void applyInterpose(void) {
 
     Dl_info di; dladdr((void *)&applyInterpose, &di);
     uint32_t cnt = _dyld_image_count();
-    int done = 0;
+    int done = 0, hits = 0;
     for (uint32_t i = 0; i < cnt; i++) {
         const struct mach_header *mh = _dyld_get_image_header(i);
         if (!mh) continue;
-        if ((void *)mh == di.dli_fbase) continue;
-        if (mh->flags & MH_DYLIB_IN_CACHE) continue;
         fn(mh, t, n);
         done++;
+        int h = scanPointers((const struct mach_header_64 *)mh, _dyld_get_image_vmaddr_slide(i), t, n);
+        if (h) { hits += h; LOG(@"hit image[%u]=%s +%d", i, _dyld_get_image_name(i), h); }
     }
-    LOG(@"patched images=%d", done);
+    LOG(@"patched images=%d ownbase=%p pointers=%d", done, di.dli_fbase, hits);
 }
 
 /* ---------- report cleaning ---------- */
@@ -287,11 +315,8 @@ static NSData *cleanProto(NSData *in) {
             do { if (i>=n) return in; c=b[i++]; len |= (uint64_t)(c&0x7F)<<sh; sh+=7; } while (c&0x80);
             if (i+len > n) return in;
             [out appendBytes:b+t0 length:(i-t0)];
-            if (f==3 || f==4 || f==7) {
-                out.length -= (i-l0);
-                uint8_t z = 0; [out appendBytes:&z length:1];
-                i += len;
-            } else { [out appendBytes:b+i length:len]; i += len; }
+            if (f==3 || f==4 || f==7) { out.length -= (i-l0); uint8_t z = 0; [out appendBytes:&z length:1]; i += len; }
+            else { [out appendBytes:b+i length:len]; i += len; }
         } else if (w==0) {
             while (i<n && (b[i]&0x80)) i++;
             if (i>=n) return in;
@@ -368,7 +393,6 @@ __attribute__((constructor)) static void boot(void) {
     oSetBody = (void *)method_getImplementation(m);
     method_setImplementation(m, (IMP)nSetBody);
 
-    /* self-test: نداء open عادي من داخل مكتبتنا بعد الربط */
     gHit = 0;
     int fd = open(logPath().fileSystemRepresentation, O_RDONLY);
     if (fd >= 0) close(fd);
