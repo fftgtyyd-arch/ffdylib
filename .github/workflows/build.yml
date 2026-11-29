@@ -7,10 +7,12 @@ jobs:
       - uses: actions/checkout@v4
       - run: xcrun -sdk iphoneos clang -arch arm64 -dynamiclib -fobjc-arc -miphoneos-version-min=15.0 -framework Foundation -o FFDylib.dylib main.m
       - run: |
+          brew install dpkg
           mkdir -p layout/DEBIAN layout/var/jb/usr/lib/TweakInject
           cp FFDylib.dylib layout/var/jb/usr/lib/TweakInject/
           cp FFDylib.plist layout/var/jb/usr/lib/TweakInject/
           cp control layout/DEBIAN/control
-          dpkg-deb -b layout FFDylib.deb
+          echo "" >> layout/DEBIAN/control
+          dpkg-deb -Zgzip -b layout FFDylib.deb
       - uses: actions/upload-artifact@v4
         with: { name: deb, path: FFDylib.deb }
