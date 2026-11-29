@@ -9,6 +9,9 @@
 #import <stdarg.h>
 #import <limits.h>
 #import <pthread.h>
+#import <dlfcn.h>
+#import <mach-o/dyld.h>
+#import <mach-o/loader.h>
 
 static const char *KEY = "Yg&tc%DEuh6%Zc^8";
 static const char *IV  = "6oyZDr22E3ychjM%";
@@ -37,6 +40,31 @@ static void LOG(NSString *fmt, ...) {
 static NSDictionary<NSString*, NSData*> *gPayloads = nil;
 static pthread_mutex_t gLock = PTHREAD_MUTEX_INITIALIZER;
 
+/* ---------- real function pointers ---------- */
+static void *libsys(void) {
+    static void *h = NULL;
+    if (!h) h = dlopen("/usr/lib/libSystem.B.dylib", RTLD_NOW);
+    return h;
+}
+static void *REAL(const char *s) { void *h = libsys(); return h ? dlsym(h, s) : NULL; }
+
+static int   (*r_open)(const char *, int, ...);
+static int   (*r_open_nc)(const char *, int, ...);
+static int   (*r_openat)(int, const char *, int, ...);
+static int   (*r_openat_nc)(int, const char *, int, ...);
+static FILE *(*r_fopen)(const char *, const char *);
+static int   (*r_close)(int);
+static int   (*r_unlink)(const char *);
+static int   (*r_unlinkat)(int, const char *, int);
+static int   (*r_rename)(const char *, const char *);
+static int   (*r_renameat)(int, const char *, int, const char *);
+static int   (*r_remove)(const char *);
+static int   (*r_stat)(const char *, struct stat *);
+static int   (*r_lstat)(const char *, struct stat *);
+static int   (*r_fstatat)(int, const char *, struct stat *, int);
+
+static volatile int gHit = 0;
+
 static void loadPayloads(void) {
     NSMutableDictionary *m = [NSMutableDictionary dictionary];
     NSArray *names = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:payloadDir() error:NULL];
@@ -56,12 +84,12 @@ static NSData *payloadFor(const char *path) {
     if (![p containsString:@"contentcache"]) return nil;
     return gPayloads[p.lastPathComponent];
 }
-static NSString *payloadPathFor(const char *path) {
-    return [payloadDir() stringByAppendingPathComponent:@(path).lastPathComponent];
+static const char *payloadPathFor(const char *path) {
+    return [payloadDir() stringByAppendingPathComponent:@(path).lastPathComponent].fileSystemRepresentation;
 }
 
 /* ---------- fd tracking ---------- */
-#define MAXFD 128
+#define MAXFD 192
 static int gFd[MAXFD];
 static char gFdPath[MAXFD][PATH_MAX];
 
@@ -83,12 +111,12 @@ static BOOL untrackFd(int fd, char *out) {
 
 static void restorePath(const char *path) {
     NSData *d = gPayloads[@(path).lastPathComponent];
-    if (!d.length) return;
-    int fd = open(path, O_WRONLY|O_CREAT|O_TRUNC, 0644);
+    if (!d.length || !r_open) return;
+    int fd = r_open(path, O_WRONLY|O_CREAT|O_TRUNC, 0644);
     if (fd < 0) return;
     const uint8_t *b = d.bytes; size_t left = d.length;
     while (left > 0) { ssize_t w = write(fd, b, left); if (w <= 0) break; b += w; left -= w; }
-    close(fd);
+    r_close(fd);
     chmod(path, 0644);
 }
 static void restoreAsync(const char *path) {
@@ -98,24 +126,9 @@ static void restoreAsync(const char *path) {
     });
 }
 
-/* ---------- interpose table ---------- */
-typedef struct { const void *n; const void *o; } Tup;
-enum { I_OPEN, I_OPENAT, I_FOPEN, I_CLOSE, I_UNLINK, I_UNLINKAT, I_RENAME, I_RENAMEAT, I_REMOVE, I_STAT, I_LSTAT, I_FSTATAT, I_COUNT };
-
-static int   (*r_open)(const char *, int, ...);
-static int   (*r_openat)(int, const char *, int, ...);
-static FILE *(*r_fopen)(const char *, const char *);
-static int   (*r_close)(int);
-static int   (*r_unlink)(const char *);
-static int   (*r_unlinkat)(int, const char *, int);
-static int   (*r_rename)(const char *, const char *);
-static int   (*r_renameat)(int, const char *, int, const char *);
-static int   (*r_remove)(const char *);
-static int   (*r_stat)(const char *, struct stat *);
-static int   (*r_lstat)(const char *, struct stat *);
-static int   (*r_fstatat)(int, const char *, struct stat *, int);
-
+/* ---------- handlers ---------- */
 static int h_open(const char *p, int flags, ...) {
+    gHit = 1;
     mode_t mode = 0;
     if (flags & O_CREAT) { va_list a; va_start(a, flags); mode = (mode_t)va_arg(a, int); va_end(a); }
     if (!payloadFor(p)) return r_open(p, flags, mode);
@@ -127,10 +140,25 @@ static int h_open(const char *p, int flags, ...) {
         return fd;
     }
     LOG(@"C open R %s", p);
-    return r_open(payloadPathFor(p).fileSystemRepresentation, flags, mode);
+    return r_open(payloadPathFor(p), flags, mode);
 }
-
+static int h_open_nc(const char *p, int flags, ...) {
+    gHit = 1;
+    mode_t mode = 0;
+    if (flags & O_CREAT) { va_list a; va_start(a, flags); mode = (mode_t)va_arg(a, int); va_end(a); }
+    if (!payloadFor(p) || !r_open_nc) return r_open_nc(p, flags, mode);
+    if (flags & (O_WRONLY|O_RDWR|O_CREAT|O_TRUNC|O_APPEND)) {
+        if (flags & O_EXCL) flags &= ~O_EXCL;
+        LOG(@"C open$NC W %s", p);
+        int fd = r_open_nc(p, flags, mode);
+        if (fd >= 0) trackFd(fd, p);
+        return fd;
+    }
+    LOG(@"C open$NC R %s", p);
+    return r_open_nc(payloadPathFor(p), flags, mode);
+}
 static int h_openat(int d, const char *p, int flags, ...) {
+    gHit = 1;
     mode_t mode = 0;
     if (flags & O_CREAT) { va_list a; va_start(a, flags); mode = (mode_t)va_arg(a, int); va_end(a); }
     if (!payloadFor(p)) return r_openat(d, p, flags, mode);
@@ -142,22 +170,20 @@ static int h_openat(int d, const char *p, int flags, ...) {
         return fd;
     }
     LOG(@"C openat R %s", p);
-    return r_openat(d, payloadPathFor(p).fileSystemRepresentation, flags, mode);
+    return r_openat(d, payloadPathFor(p), flags, mode);
 }
-
 static FILE *h_fopen(const char *p, const char *m) {
+    gHit = 1;
     if (!payloadFor(p)) return r_fopen(p, m);
     if (strpbrk(m, "wa+")) { LOG(@"C fopen W %s", p); return r_fopen(p, m); }
     LOG(@"C fopen R %s", p);
-    return r_fopen(payloadPathFor(p).fileSystemRepresentation, m);
+    return r_fopen(payloadPathFor(p), m);
 }
-
 static int h_close(int fd) {
     char path[PATH_MAX];
     if (untrackFd(fd, path)) { int r = r_close(fd); restoreAsync(path); return r; }
     return r_close(fd);
 }
-
 static int h_unlink(const char *p) {
     int r = r_unlink(p);
     if (payloadFor(p)) { LOG(@"C unlink %s", p); restoreAsync(p); }
@@ -184,33 +210,58 @@ static int h_remove(const char *p) {
     return r;
 }
 static int h_stat(const char *p, struct stat *st) {
-    if (payloadFor(p)) { LOG(@"C stat %s", p); return r_stat(payloadPathFor(p).fileSystemRepresentation, st); }
+    if (payloadFor(p)) return r_stat(payloadPathFor(p), st);
     return r_stat(p, st);
 }
 static int h_lstat(const char *p, struct stat *st) {
-    if (payloadFor(p)) return r_lstat(payloadPathFor(p).fileSystemRepresentation, st);
+    if (payloadFor(p)) return r_lstat(payloadPathFor(p), st);
     return r_lstat(p, st);
 }
 static int h_fstatat(int d, const char *p, struct stat *st, int f) {
-    if (payloadFor(p)) return r_fstatat(d, payloadPathFor(p).fileSystemRepresentation, st, f);
+    if (payloadFor(p)) return r_fstatat(d, payloadPathFor(p), st, f);
     return r_fstatat(d, p, st, f);
 }
 
-__attribute__((used, section("__DATA,__interpose")))
-static Tup gInterpose[I_COUNT] = {
-    [I_OPEN]     = { (void *)h_open,     (void *)open },
-    [I_OPENAT]   = { (void *)h_openat,   (void *)openat },
-    [I_FOPEN]    = { (void *)h_fopen,    (void *)fopen },
-    [I_CLOSE]    = { (void *)h_close,    (void *)close },
-    [I_UNLINK]   = { (void *)h_unlink,   (void *)unlink },
-    [I_UNLINKAT] = { (void *)h_unlinkat, (void *)unlinkat },
-    [I_RENAME]   = { (void *)h_rename,   (void *)rename },
-    [I_RENAMEAT] = { (void *)h_renameat, (void *)renameat },
-    [I_REMOVE]   = { (void *)h_remove,   (void *)remove },
-    [I_STAT]     = { (void *)h_stat,     (void *)stat },
-    [I_LSTAT]    = { (void *)h_lstat,    (void *)lstat },
-    [I_FSTATAT]  = { (void *)h_fstatat,  (void *)fstatat },
-};
+/* ---------- dynamic interpose ---------- */
+struct dyld_interpose_tuple { const void *replacement; const void *replacee; };
+typedef void (*interpose_fn)(const struct mach_header *, const struct dyld_interpose_tuple *, size_t);
+
+static void applyInterpose(void) {
+    interpose_fn fn = (interpose_fn)dlsym(RTLD_DEFAULT, "dyld_dynamic_interpose");
+    if (!fn) { LOG(@"dyld_dynamic_interpose MISSING"); return; }
+
+    struct dyld_interpose_tuple t[16]; size_t n = 0;
+#define ADD(sym, rep, var) do { void *o = REAL(sym); if (o) { var = (void *)o; t[n].replacement = (void *)(rep); t[n].replacee = o; n++; } } while (0)
+    ADD("open", h_open, r_open);
+    ADD("open$NOCANCEL", h_open_nc, r_open_nc);
+    ADD("openat", h_openat, r_openat);
+    ADD("fopen", h_fopen, r_fopen);
+    ADD("close", h_close, r_close);
+    ADD("unlink", h_unlink, r_unlink);
+    ADD("unlinkat", h_unlinkat, r_unlinkat);
+    ADD("rename", h_rename, r_rename);
+    ADD("renameat", h_renameat, r_renameat);
+    ADD("remove", h_remove, r_remove);
+    ADD("stat", h_stat, r_stat);
+    ADD("lstat", h_lstat, r_lstat);
+    ADD("fstatat", h_fstatat, r_fstatat);
+#undef ADD
+    LOG(@"tuples=%zu", n);
+    if (!n) return;
+
+    Dl_info di; dladdr((void *)&applyInterpose, &di);
+    uint32_t cnt = _dyld_image_count();
+    int done = 0;
+    for (uint32_t i = 0; i < cnt; i++) {
+        const struct mach_header *mh = _dyld_get_image_header(i);
+        if (!mh) continue;
+        if ((void *)mh == di.dli_fbase) continue;
+        if (mh->flags & MH_DYLIB_IN_CACHE) continue;
+        fn(mh, t, n);
+        done++;
+    }
+    LOG(@"patched images=%d", done);
+}
 
 /* ---------- report cleaning ---------- */
 static NSData *aes(NSData *in, CCOperation op) {
@@ -289,17 +340,16 @@ static void nSetBody(id self, SEL _cmd, NSData *b) {
 /* ---------- watchdog ---------- */
 static void enforce(void) {
     @autoreleasepool {
-        if (!gPayloads.count) return;
+        if (!gPayloads.count || !r_stat) return;
         for (NSString *n in gPayloads) {
             NSString *p = [cacheDir() stringByAppendingPathComponent:n];
             struct stat st;
-            if (stat(p.fileSystemRepresentation, &st) == 0 && (NSUInteger)st.st_size == [gPayloads[n] length]) continue;
+            if (r_stat(p.fileSystemRepresentation, &st) == 0 && (NSUInteger)st.st_size == [gPayloads[n] length]) continue;
             LOG(@"enforce %@", n);
             restorePath(p.fileSystemRepresentation);
         }
     }
 }
-
 static int gTicks = 0;
 static void tick(void) {
     gTicks++;
@@ -312,24 +362,17 @@ __attribute__((constructor)) static void boot(void) {
     loadPayloads();
     [[NSFileManager defaultManager] createDirectoryAtPath:payloadDir() withIntermediateDirectories:YES attributes:nil error:NULL];
 
-    r_open     = (void *)gInterpose[I_OPEN].o;
-    r_openat   = (void *)gInterpose[I_OPENAT].o;
-    r_fopen    = (void *)gInterpose[I_FOPEN].o;
-    r_close    = (void *)gInterpose[I_CLOSE].o;
-    r_unlink   = (void *)gInterpose[I_UNLINK].o;
-    r_unlinkat = (void *)gInterpose[I_UNLINKAT].o;
-    r_rename   = (void *)gInterpose[I_RENAME].o;
-    r_renameat = (void *)gInterpose[I_RENAMEAT].o;
-    r_remove   = (void *)gInterpose[I_REMOVE].o;
-    r_stat     = (void *)gInterpose[I_STAT].o;
-    r_lstat    = (void *)gInterpose[I_LSTAT].o;
-    r_fstatat  = (void *)gInterpose[I_FSTATAT].o;
-
-    LOG(@"boot ok | interpose=%@", ((void *)open == (void *)h_open) ? @"ACTIVE" : @"INACTIVE");
+    applyInterpose();
 
     Method m = class_getInstanceMethod(objc_getClass("NSMutableURLRequest"), @selector(setHTTPBody:));
     oSetBody = (void *)method_getImplementation(m);
     method_setImplementation(m, (IMP)nSetBody);
+
+    /* self-test: نداء open عادي من داخل مكتبتنا بعد الربط */
+    gHit = 0;
+    int fd = open(logPath().fileSystemRepresentation, O_RDONLY);
+    if (fd >= 0) close(fd);
+    LOG(@"selftest=%@", gHit ? @"ACTIVE" : @"INACTIVE");
 
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 300000000LL), dispatch_get_global_queue(0, 0), ^{ tick(); });
 }
