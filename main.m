@@ -19,13 +19,20 @@
 #import <mach-o/loader.h>
 #import <mach-o/nlist.h>
 
-#define VER "2.0"
+#define VER "3.0"
+#define MAXPAY 8
+#define MAXFD  256
+#define MAXIMG 1400
+#define MAXSLOT 900
+#define MAXSWZ 48
+#define MAXTRY 3
+#define LOGMAX 524288
+
 typedef struct __SecStaticCode *SecStaticCodeRef;
 typedef struct __SecCode *SecCodeRef;
 typedef struct __SecRequirement *SecRequirementRef;
 typedef struct __SecTask *SecTaskRef;
 typedef uint32_t SecCSFlags;
-
 #define CS_OPS_STATUS 0
 #define CS_VALID_ 0x0000001
 #define CS_DEBUGGED_ 0x10000000
@@ -46,18 +53,22 @@ static NSString *origDir(void){ return [home() stringByAppendingPathComponent:@"
 static NSString *logPath(void){ return [home() stringByAppendingPathComponent:@"Documents/ffdylib.log"]; }
 static NSString *flagPath(void){ return [home() stringByAppendingPathComponent:@"Documents/FFPayload/.verbose"]; }
 
-/* ============ state ============ */
+/* ================= state ================= */
 static volatile int gReady = 0;
 static volatile int gVerbose = 0;
 static __thread int inLog = 0;
 static pthread_mutex_t gLock = PTHREAD_MUTEX_INITIALIZER;
+static long gSeq = 0;
 static void *gOwnBase = NULL;
 static uint32_t gOwnIndex = 0xFFFFFFFF;
 static char gOwnName[256];
 static void *gMainBase = NULL;
 static char gMainPath[PATH_MAX];
+static unsigned char gProc[MAXIMG];
+static unsigned char gTry[MAXIMG];
+static int gMainHidden = 0;
+static uint32_t gLastCount = 0;
 
-#define MAXPAY 8
 static char *gDisk[MAXPAY];
 static char *gPay[MAXPAY];
 static NSData *gData[MAXPAY];
@@ -67,18 +78,18 @@ static void *libsys(void){ static void *h=NULL; if(!h) h=dlopen("/usr/lib/libSys
 static void *REAL(const char *s){ void *h=libsys(); return h?dlsym(h,s):NULL; }
 static void *ANY(const char *s){ return dlsym(RTLD_DEFAULT,s); }
 
-/* ============ log ============ */
+/* ================= log ================= */
 static void LOGv(NSString *fmt, va_list a) {
     if (inLog) return;
     inLog = 1;
     @autoreleasepool {
         @try {
             NSString *s = [[NSString alloc] initWithFormat:fmt arguments:a];
-            NSString *line = [NSString stringWithFormat:@"[%.3f] %@\n", (double)clock_gettime_nsec_np(CLOCK_MONOTONIC)/1e9, s];
+            NSString *line = [NSString stringWithFormat:@"[%06ld] %@\n", ++gSeq, s];
             NSString *p = logPath();
             NSFileManager *fm = [NSFileManager defaultManager];
             NSDictionary *at = [fm attributesOfItemAtPath:p error:NULL];
-            if (at && [at fileSize] > 524288) [fm removeItemAtPath:p error:NULL];
+            if (at && [at fileSize] > LOGMAX) [fm removeItemAtPath:p error:NULL];
             if (![fm fileExistsAtPath:p]) [fm createFileAtPath:p contents:nil attributes:nil];
             NSFileHandle *h = [NSFileHandle fileHandleForWritingAtPath:p];
             [h seekToEndOfFile];
@@ -88,18 +99,18 @@ static void LOGv(NSString *fmt, va_list a) {
     }
     inLog = 0;
 }
-static void LOG(NSString *fmt, ...) { va_list a; va_start(a,fmt); LOGv(fmt,a); va_end(a); }
-static void LOGF(NSString *fmt, ...) { if (!gVerbose) return; va_list a; va_start(a,fmt); LOGv(fmt,a); va_end(a); }
-static const char *caller(void) {
+static void LOG(NSString *f, ...)  { va_list a; va_start(a,f); LOGv(f,a); va_end(a); }
+static void LOGF(NSString *f, ...) { if(!gVerbose) return; va_list a; va_start(a,f); LOGv(f,a); va_end(a); }
+static const char *caller(void){
     Dl_info d;
-    if (dladdr(__builtin_return_address(0), &d) && d.dli_fname) {
+    if (dladdr(__builtin_return_address(0),&d) && d.dli_fname){
         const char *s = strrchr(d.dli_fname,'/');
         return s ? s+1 : d.dli_fname;
     }
     return "?";
 }
 
-/* ============ originals ============ */
+/* ================= originals ================= */
 static int   (*r_open)(const char*,int,...);
 static int   (*r_open_nc)(const char*,int,...);
 static int   (*r_open_dp)(const char*,int,...);
@@ -136,7 +147,7 @@ static OSStatus (*p_scinfo)(SecCodeRef,SecCSFlags,CFDictionaryRef*);
 static CFTypeRef (*p_ent)(SecTaskRef,CFStringRef,CFErrorRef*);
 static CFStringRef (*p_signid)(SecTaskRef,CFErrorRef*);
 
-/* ============ hide ============ */
+/* ================= hide ================= */
 static const char *kHidePaths[] = {
     "/var/jb","/usr/lib/substitute","/usr/lib/libsubstitute","/usr/lib/libhooker",
     "/usr/lib/substrate","/usr/lib/frida","/usr/sbin/frida-server","/usr/bin/cycript",
@@ -146,228 +157,221 @@ static const char *kHidePaths[] = {
 };
 static const char *kHideNames[] = { "FFPayload","FFOriginal","ffdylib.log",NULL };
 
-static inline BOOL hidePath(const char *p) {
-    if (!p || p[0] != '/') return NO;
-    for (int i = 0; kHidePaths[i]; i++) {
-        size_t l = strlen(kHidePaths[i]);
-        if (strncmp(p,kHidePaths[i],l)==0 && (p[l]==0 || p[l]=='/')) return YES;
+static inline BOOL hidePath(const char *p){
+    if(!p||p[0]!='/')return NO;
+    for(int i=0;kHidePaths[i];i++){
+        size_t l=strlen(kHidePaths[i]);
+        if(!strncmp(p,kHidePaths[i],l)&&(p[l]==0||p[l]=='/'))return YES;
     }
     return NO;
 }
-static inline BOOL hideName(const char *n) {
-    if (!n) return NO;
-    for (int i = 0; kHideNames[i]; i++) if (strcmp(n,kHideNames[i])==0) return YES;
+static inline BOOL hideName(const char *n){
+    if(!n)return NO;
+    for(int i=0;kHideNames[i];i++) if(!strcmp(n,kHideNames[i]))return YES;
     return NO;
 }
 
-/* ============ payload ============ */
-static inline const char *base(const char *p) { const char *b = p ? strrchr(p,'/') : NULL; return b ? b+1 : p; }
+/* ================= payload ================= */
+static inline const char *base(const char *p){ const char *b=p?strrchr(p,'/'):NULL; return b?b+1:p; }
 
-static BOOL nameInCache(const char *n) {
-    char t[PATH_MAX];
-    snprintf(t,sizeof(t),"%s/%s",cacheDir().fileSystemRepresentation,n);
-    struct stat st;
-    return r_stat && r_stat(t,&st)==0;
-}
-static void addPay(const char *file, const char *disk) {
-    if (gPayN >= MAXPAY) return;
-    gPay[gPayN] = strdup(file);
-    gDisk[gPayN] = strdup(disk ? disk : file);
-    gData[gPayN] = [NSData dataWithContentsOfFile:[payloadDir() stringByAppendingPathComponent:@(file)]];
-    if (!gData[gPayN].length) { free(gPay[gPayN]); free(gDisk[gPayN]); return; }
+static void addPay(const char *file,const char *disk){
+    if(gPayN>=MAXPAY)return;
+    NSString *pp=[payloadDir() stringByAppendingPathComponent:@(file)];
+    NSData *d=[NSData dataWithContentsOfFile:pp];
+    if(!d.length||d.length>50*1024*1024)return;
+    gPay[gPayN]=strdup(file);
+    gDisk[gPayN]=strdup(disk?disk:file);
+    gData[gPayN]=d;
     gPayN++;
 }
-static void loadPayloads(void) {
-    NSFileManager *fm = [NSFileManager defaultManager];
+static void loadPayloads(void){
+    NSFileManager *fm=[NSFileManager defaultManager];
     [fm createDirectoryAtPath:payloadDir() withIntermediateDirectories:YES attributes:nil error:NULL];
-    [fm createDirectoryAtPath:origDir() withIntermediateDirectories:YES attributes:nil error:NULL];
-    gVerbose = [fm fileExistsAtPath:flagPath()];
+    [fm createDirectoryAtPath:origDir()    withIntermediateDirectories:YES attributes:nil error:NULL];
+    gVerbose=[fm fileExistsAtPath:flagPath()];
 
-    NSMutableArray *cands = [NSMutableArray array];
-    for (NSString *n in [fm contentsOfDirectoryAtPath:payloadDir() error:NULL])
-        if (![n hasPrefix:@"."]) [cands addObject:n];
-    if (!cands.count) {
-        for (NSString *n in [fm contentsOfDirectoryAtPath:home() error:NULL])
-            if ([n hasPrefix:@"cache_res"] && ![n hasSuffix:@".bak"]) [cands addObject:n];
+    NSMutableArray *cand=[NSMutableArray array];
+    for(NSString *n in [fm contentsOfDirectoryAtPath:payloadDir() error:NULL])
+        if(![n hasPrefix:@"."]) [cand addObject:n];
+    if(!cand.count)
+        for(NSString *n in [fm contentsOfDirectoryAtPath:home() error:NULL])
+            if([n hasPrefix:@"cache_res"]&&![n hasSuffix:@".bak"]) [cand addObject:n];
+
+    NSArray *disk=[fm contentsOfDirectoryAtPath:cacheDir() error:NULL];
+    NSMutableArray *orph=[NSMutableArray array];
+    for(NSString *n in disk) if([n hasPrefix:@"cache_res"]) [orph addObject:n];
+
+    for(NSString *n in cand){
+        NSString *m=nil;
+        if([disk containsObject:n]) m=n;
+        else if(orph.count==1) m=orph[0];
+        addPay(n.UTF8String,m.UTF8String);
     }
-
-    NSArray *onDisk = [fm contentsOfDirectoryAtPath:cacheDir() error:NULL];
-    NSMutableArray *orphans = [NSMutableArray array];
-    for (NSString *n in onDisk) if ([n hasPrefix:@"cache_res"]) [orphans addObject:n];
-
-    for (NSString *n in cands) {
-        NSString *match = nil;
-        if ([onDisk containsObject:n]) match = n;
-        else if (orphans.count == 1) match = orphans[0];
-        addPay(n.UTF8String, match.UTF8String);
-    }
-    LOG(@"payloads=%d verbose=%d orphans=%lu", gPayN, gVerbose, (unsigned long)orphans.count);
-    for (int i=0;i<gPayN;i++) {
-        NSString *o = [origDir() stringByAppendingPathComponent:@(gDisk[i])];
+    LOG(@"payloads=%d verbose=%d disk=%lu",gPayN,gVerbose,(unsigned long)orph.count);
+    for(int i=0;i<gPayN;i++){
+        NSString *o=[origDir() stringByAppendingPathComponent:@(gDisk[i])];
         struct stat st;
-        BOOL has = r_stat && r_stat(o.fileSystemRepresentation,&st)==0;
-        LOG(@"  %s -> %s | payload=%lu orig=%lld%s", gPay[i], gDisk[i],
-            (unsigned long)gData[i].length, has?(long long)st.st_size:-1,
-            (has && (unsigned long long)st.st_size==gData[i].length)?"":" <== SIZE_DIFF");
+        BOOL has=r_stat&&r_stat(o.fileSystemRepresentation,&st)==0;
+        LOG(@"  %s -> %s | len=%lu orig=%lld%s",gPay[i],gDisk[i],
+            (unsigned long)gData[i].length,has?(long long)st.st_size:-1,
+            (!has||(unsigned long long)st.st_size==gData[i].length)?"":" <== DIFF");
     }
 }
-static inline NSData *payloadFor(const char *path) {
-    if (!path || !gPayN) return nil;
-    const char *b = base(path);
-    if (!b || !*b) return nil;
-    for (int i=0;i<gPayN;i++) if (strcmp(b,gDisk[i])==0 || strcmp(b,gPay[i])==0) return gData[i];
+static inline NSData *payloadFor(const char *p){
+    if(!p||!gPayN)return nil;
+    const char *b=base(p);
+    if(!b||!*b)return nil;
+    for(int i=0;i<gPayN;i++)
+        if(!strcmp(b,gDisk[i])||!strcmp(b,gPay[i])) return gData[i];
     return nil;
 }
-static inline const char *payPath(const char *path) {
-    static __thread char buf[PATH_MAX];
-    snprintf(buf,sizeof(buf),"%s/%s",payloadDir().fileSystemRepresentation,base(path));
-    return buf;
+static inline const char *payPath(const char *p){
+    static __thread char b[PATH_MAX];
+    snprintf(b,sizeof(b),"%s/%s",payloadDir().fileSystemRepresentation,base(p));
+    return b;
 }
-static inline const char *diskPath(const char *path) {
-    static __thread char buf[PATH_MAX];
-    const char *b = base(path);
-    for (int i=0;i<gPayN;i++) if (b && strcmp(b,gPay[i])==0) { snprintf(buf,sizeof(buf),"%s/%s",cacheDir().fileSystemRepresentation,gDisk[i]); return buf; }
-    snprintf(buf,sizeof(buf),"%s",path);
-    return buf;
+static inline const char *diskPath(const char *p){
+    static __thread char b[PATH_MAX];
+    const char *n=base(p);
+    for(int i=0;i<gPayN;i++)
+        if(n&&!strcmp(n,gPay[i])){ snprintf(b,sizeof(b),"%s/%s",cacheDir().fileSystemRepresentation,gDisk[i]); return b; }
+    snprintf(b,sizeof(b),"%s",p);
+    return b;
 }
 
-/* ============ restore ============ */
-static void stamp(const char *dst, const char *src) {
+/* ================= restore ================= */
+static void stamp(const char *dst,const char *src){
     struct stat s;
-    if (r_stat && r_stat(src,&s)==0) {
-        struct timespec t[2] = { s.st_atimespec, s.st_mtimespec };
+    if(r_stat&&r_stat(src,&s)==0){
+        struct timespec t[2]={s.st_atimespec,s.st_mtimespec};
         utimensat(AT_FDCWD,dst,t,0);
     }
 }
-static void restorePath(const char *path) {
-    NSData *d = payloadFor(path);
-    if (!d.length || !r_open) return;
-    const char *real = diskPath(path);
-    int fd = r_open(real,O_WRONLY|O_CREAT|O_TRUNC,0644);
-    if (fd < 0) return;
-    const uint8_t *b = d.bytes; size_t left = d.length;
-    while (left) { ssize_t w = write(fd,b,left); if (w<=0) break; b+=w; left-=w; }
+static void restorePath(const char *p){
+    NSData *d=payloadFor(p);
+    if(!d.length||!r_open)return;
+    const char *real=diskPath(p);
+    int fd=r_open(real,O_WRONLY|O_CREAT|O_TRUNC,0644);
+    if(fd<0)return;
+    const uint8_t *b=d.bytes; size_t l=d.length;
+    while(l){ ssize_t w=write(fd,b,l); if(w<=0)break; b+=w; l-=w; }
     r_close(fd);
     chmod(real,0644);
-    stamp(real,payPath(path));
+    stamp(real,payPath(p));
     LOG(@"RESTORE %s",real);
 }
-static void restoreAsync(const char *path) {
-    char *c = strdup(path);
+static void restoreAsync(const char *p){
+    char *c=strdup(p);
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,60000000LL),dispatch_get_global_queue(0,0),^{
-        @autoreleasepool { restorePath(c); free(c); }
+        @autoreleasepool{ restorePath(c); free(c); }
     });
 }
 
-#define MAXFD 256
 static char gFd[MAXFD];
 static char gFdPath[MAXFD][PATH_MAX];
 static void trackFd(int fd,const char *p){
     if(fd<0||fd>=MAXFD)return;
     pthread_mutex_lock(&gLock); gFd[fd]=1; strlcpy(gFdPath[fd],p,PATH_MAX); pthread_mutex_unlock(&gLock);
 }
-static BOOL untrackFd(int fd,char *out){
+static BOOL untrackFd(int fd,char *o){
     if(fd<0||fd>=MAXFD)return NO;
     BOOL h=NO;
     pthread_mutex_lock(&gLock);
-    if(gFd[fd]){ gFd[fd]=0; strlcpy(out,gFdPath[fd],PATH_MAX); h=YES; }
+    if(gFd[fd]){ gFd[fd]=0; strlcpy(o,gFdPath[fd],PATH_MAX); h=YES; }
     pthread_mutex_unlock(&gLock);
     return h;
 }
-static void captureOriginal(const char *path){
-    const char *b = base(path); if(!b) return;
-    NSString *dst = [origDir() stringByAppendingPathComponent:@(b)];
-    if ([[NSFileManager defaultManager] fileExistsAtPath:dst]) return;
+static void captureOriginal(const char *p){
+    const char *n=base(p); if(!n)return;
+    NSString *dst=[origDir() stringByAppendingPathComponent:@(n)];
+    if([[NSFileManager defaultManager] fileExistsAtPath:dst])return;
     struct stat st;
-    if(!r_stat||r_stat(path,&st)!=0||st.st_size<=0)return;
-    int in=r_open(path,O_RDONLY,0); if(in<0)return;
+    if(!r_stat||r_stat(p,&st)!=0||st.st_size<=0)return;
+    int in=r_open(p,O_RDONLY,0); if(in<0)return;
     int out=r_open(dst.fileSystemRepresentation,O_WRONLY|O_CREAT|O_TRUNC,0644);
     if(out>=0){
-        char buf[65536]; ssize_t n;
-        while((n=read(in,buf,sizeof(buf)))>0) write(out,buf,n);
-        r_close(out); stamp(dst.fileSystemRepresentation,path);
-        LOG(@"CAPTURE %s",path);
+        char b[65536]; ssize_t r;
+        while((r=read(in,b,sizeof(b)))>0) write(out,b,r);
+        r_close(out);
+        stamp(dst.fileSystemRepresentation,p);
+        LOG(@"CAPTURE %s",p);
     }
     r_close(in);
 }
 
-/* ============ fs hooks ============ */
-#define GUARD(expr, fallback) do { if(!gReady) return fallback; } while(0)
-
-static int h_open(const char *p,int flags,...){
-    mode_t mode=0;
-    if(flags&O_CREAT){va_list a;va_start(a,flags);mode=(mode_t)va_arg(a,int);va_end(a);}
-    if(!gReady||!payloadFor(p)) {
-        if(gReady&&hidePath(p)){struct stat st;if(r_stat&&r_stat(p,&st)!=0){errno=ENOENT;return -1;}}
-        return r_open(p,flags,mode);
-    }
-    if(flags&(O_WRONLY|O_RDWR|O_CREAT|O_TRUNC|O_APPEND)){
-        if(flags&O_EXCL)flags&=~O_EXCL;
-        LOGF(@"W open [%s] %s",caller(),p);
-        int fd=r_open(diskPath(p),flags,mode);
-        if(fd>=0)trackFd(fd,p);
-        return fd;
-    }
-    LOGF(@"R open [%s] %s",caller(),p);
-    int fd=r_open(payPath(p),flags,mode);
-    return fd>=0?fd:r_open(p,flags,mode);
-}
-static int h_open_nc(const char *p,int flags,...){
-    mode_t mode=0;
-    if(flags&O_CREAT){va_list a;va_start(a,flags);mode=(mode_t)va_arg(a,int);va_end(a);}
-    if(!gReady||!payloadFor(p)||!r_open_nc) return r_open_nc(p,flags,mode);
-    if(flags&(O_WRONLY|O_RDWR|O_CREAT|O_TRUNC|O_APPEND)){
-        if(flags&O_EXCL)flags&=~O_EXCL;
-        int fd=r_open_nc(diskPath(p),flags,mode);
-        if(fd>=0)trackFd(fd,p);
-        return fd;
-    }
-    int fd=r_open_nc(payPath(p),flags,mode);
-    return fd>=0?fd:r_open_nc(p,flags,mode);
-}
-static int h_open_dp(const char *p,int flags,...){
-    mode_t mode=0;
-    if(flags&O_CREAT){va_list a;va_start(a,flags);mode=(mode_t)va_arg(a,int);va_end(a);}
-    if(!r_open_dp) return h_open(p,flags,mode);
-    if(!gReady||!payloadFor(p)) return r_open_dp(p,flags,mode);
-    if(flags&(O_WRONLY|O_RDWR|O_CREAT|O_TRUNC|O_APPEND)){
-        if(flags&O_EXCL)flags&=~O_EXCL;
-        int fd=r_open_dp(diskPath(p),flags,mode);
-        if(fd>=0)trackFd(fd,p);
-        return fd;
-    }
-    int fd=r_open_dp(payPath(p),flags,mode);
-    return fd>=0?fd:r_open_dp(p,flags,mode);
-}
-static int h_openat(int d,const char *p,int flags,...){
-    mode_t mode=0;
-    if(flags&O_CREAT){va_list a;va_start(a,flags);mode=(mode_t)va_arg(a,int);va_end(a);}
+/* ================= fs hooks ================= */
+static int h_open(const char *p,int f,...){
+    mode_t m=0;
+    if(f&O_CREAT){va_list a;va_start(a,f);m=(mode_t)va_arg(a,int);va_end(a);}
     if(!gReady||!payloadFor(p)){
-        if(gReady&&hidePath(p)){struct stat st;if(r_fstatat&&r_fstatat(d,p,&st,0)!=0){errno=ENOENT;return -1;}}
-        return r_openat(d,p,flags,mode);
+        if(gReady&&hidePath(p)){struct stat s;if(r_stat&&r_stat(p,&s)!=0){errno=ENOENT;return -1;}}
+        return r_open(p,f,m);
     }
-    if(flags&(O_WRONLY|O_RDWR|O_CREAT|O_TRUNC|O_APPEND)){
-        if(flags&O_EXCL)flags&=~O_EXCL;
-        LOGF(@"W openat [%s] %s",caller(),p);
-        int fd=r_openat(d,diskPath(p),flags,mode);
+    if(f&(O_WRONLY|O_RDWR|O_CREAT|O_TRUNC|O_APPEND)){
+        if(f&O_EXCL)f&=~O_EXCL;
+        LOGF(@"W open [%s]",caller());
+        int fd=r_open(diskPath(p),f,m);
         if(fd>=0)trackFd(fd,p);
         return fd;
     }
-    int fd=r_openat(d,payPath(p),flags,mode);
-    return fd>=0?fd:r_openat(d,p,flags,mode);
+    int fd=r_open(payPath(p),f,m);
+    return fd>=0?fd:r_open(p,f,m);
+}
+static int h_open_nc(const char *p,int f,...){
+    mode_t m=0;
+    if(f&O_CREAT){va_list a;va_start(a,f);m=(mode_t)va_arg(a,int);va_end(a);}
+    if(!gReady||!payloadFor(p)||!r_open_nc)return r_open_nc(p,f,m);
+    if(f&(O_WRONLY|O_RDWR|O_CREAT|O_TRUNC|O_APPEND)){
+        if(f&O_EXCL)f&=~O_EXCL;
+        int fd=r_open_nc(diskPath(p),f,m);
+        if(fd>=0)trackFd(fd,p);
+        return fd;
+    }
+    int fd=r_open_nc(payPath(p),f,m);
+    return fd>=0?fd:r_open_nc(p,f,m);
+}
+static int h_open_dp(const char *p,int f,...){
+    mode_t m=0;
+    if(f&O_CREAT){va_list a;va_start(a,f);m=(mode_t)va_arg(a,int);va_end(a);}
+    if(!r_open_dp)return h_open(p,f,m);
+    if(!gReady||!payloadFor(p))return r_open_dp(p,f,m);
+    if(f&(O_WRONLY|O_RDWR|O_CREAT|O_TRUNC|O_APPEND)){
+        if(f&O_EXCL)f&=~O_EXCL;
+        int fd=r_open_dp(diskPath(p),f,m);
+        if(fd>=0)trackFd(fd,p);
+        return fd;
+    }
+    int fd=r_open_dp(payPath(p),f,m);
+    return fd>=0?fd:r_open_dp(p,f,m);
+}
+static int h_openat(int d,const char *p,int f,...){
+    mode_t m=0;
+    if(f&O_CREAT){va_list a;va_start(a,f);m=(mode_t)va_arg(a,int);va_end(a);}
+    if(!gReady||!payloadFor(p)){
+        if(gReady&&hidePath(p)){struct stat s;if(r_fstatat&&r_fstatat(d,p,&s,0)!=0){errno=ENOENT;return -1;}}
+        return r_openat(d,p,f,m);
+    }
+    if(f&(O_WRONLY|O_RDWR|O_CREAT|O_TRUNC|O_APPEND)){
+        if(f&O_EXCL)f&=~O_EXCL;
+        int fd=r_openat(d,diskPath(p),f,m);
+        if(fd>=0)trackFd(fd,p);
+        return fd;
+    }
+    int fd=r_openat(d,payPath(p),f,m);
+    return fd>=0?fd:r_openat(d,p,f,m);
 }
 static FILE *h_fopen(const char *p,const char *m){
     if(!gReady||!payloadFor(p)){
-        if(gReady&&hidePath(p)){struct stat st;if(r_stat&&r_stat(p,&st)!=0){errno=ENOENT;return NULL;}}
+        if(gReady&&hidePath(p)){struct stat s;if(r_stat&&r_stat(p,&s)!=0){errno=ENOENT;return NULL;}}
         return r_fopen(p,m);
     }
-    if(strpbrk(m,"wa+")){ LOGF(@"W fopen [%s] %s",caller(),p); return r_fopen(diskPath(p),m); }
+    if(strpbrk(m,"wa+"))return r_fopen(diskPath(p),m);
     FILE *f=r_fopen(payPath(p),m);
     return f?f:r_fopen(p,m);
 }
 static int h_close(int fd){
-    char path[PATH_MAX];
-    if(untrackFd(fd,path)){ captureOriginal(diskPath(path)); int r=r_close(fd); restoreAsync(path); return r; }
+    char p[PATH_MAX];
+    if(untrackFd(fd,p)){ captureOriginal(diskPath(p)); int r=r_close(fd); restoreAsync(p); return r; }
     return r_close(fd);
 }
 static int h_unlink(const char *p){int r=r_unlink(p);if(gReady&&payloadFor(p))restoreAsync(p);return r;}
@@ -375,34 +379,34 @@ static int h_unlinkat(int d,const char *p,int f){int r=r_unlinkat(d,p,f);if(gRea
 static int h_rename(const char *a,const char *b){int r=r_rename(a,b);if(gReady&&payloadFor(b))restoreAsync(b);return r;}
 static int h_renameat(int da,const char *a,int db,const char *b){int r=r_renameat(da,a,db,b);if(gReady&&payloadFor(b))restoreAsync(b);return r;}
 static int h_remove(const char *p){int r=r_remove(p);if(gReady&&payloadFor(p))restoreAsync(p);return r;}
-static int h_stat(const char *p,struct stat *st){
-    if(gReady&&payloadFor(p)){ int r=r_stat(payPath(p),st); return r==0?r:r_stat(diskPath(p),st); }
-    if(gReady&&hidePath(p)&&r_stat(p,st)!=0){errno=ENOENT;return -1;}
-    return r_stat(p,st);
+static int h_stat(const char *p,struct stat *s){
+    if(gReady&&payloadFor(p)){int r=r_stat(payPath(p),s);return r==0?r:r_stat(diskPath(p),s);}
+    if(gReady&&hidePath(p)&&r_stat(p,s)!=0){errno=ENOENT;return -1;}
+    return r_stat(p,s);
 }
-static int h_lstat(const char *p,struct stat *st){
-    if(gReady&&payloadFor(p)){ int r=r_lstat(payPath(p),st); return r==0?r:r_lstat(diskPath(p),st); }
-    if(gReady&&hidePath(p)&&r_lstat(p,st)!=0){errno=ENOENT;return -1;}
-    return r_lstat(p,st);
+static int h_lstat(const char *p,struct stat *s){
+    if(gReady&&payloadFor(p)){int r=r_lstat(payPath(p),s);return r==0?r:r_lstat(diskPath(p),s);}
+    if(gReady&&hidePath(p)&&r_lstat(p,s)!=0){errno=ENOENT;return -1;}
+    return r_lstat(p,s);
 }
-static int h_fstatat(int d,const char *p,struct stat *st,int f){
-    if(gReady&&payloadFor(p)){ int r=r_fstatat(d,payPath(p),st,f); return r==0?r:r_fstatat(d,diskPath(p),st,f); }
-    if(gReady&&hidePath(p)&&r_fstatat(d,p,st,f)!=0){errno=ENOENT;return -1;}
-    return r_fstatat(d,p,st,f);
+static int h_fstatat(int d,const char *p,struct stat *s,int f){
+    if(gReady&&payloadFor(p)){int r=r_fstatat(d,payPath(p),s,f);return r==0?r:r_fstatat(d,diskPath(p),s,f);}
+    if(gReady&&hidePath(p)&&r_fstatat(d,p,s,f)!=0){errno=ENOENT;return -1;}
+    return r_fstatat(d,p,s,f);
 }
-static int h_fstat(int fd,struct stat *st){return r_fstat(fd,st);}
+static int h_fstat(int fd,struct stat *s){return r_fstat(fd,s);}
 static int h_access(const char *p,int m){
-    if(gReady&&payloadFor(p)){ int r=r_access(payPath(p),m); return r==0?r:r_access(diskPath(p),m); }
-    if(gReady&&hidePath(p)){struct stat st;if(r_stat&&r_stat(p,&st)!=0){errno=ENOENT;return -1;}}
+    if(gReady&&payloadFor(p)){int r=r_access(payPath(p),m);return r==0?r:r_access(diskPath(p),m);}
+    if(gReady&&hidePath(p)){struct stat s;if(r_stat&&r_stat(p,&s)!=0){errno=ENOENT;return -1;}}
     return r_access(p,m);
 }
 static int h_faccessat(int d,const char *p,int m,int f){
-    if(gReady&&payloadFor(p)){ int r=r_faccessat(d,payPath(p),m,f); return r==0?r:r_faccessat(d,diskPath(p),m,f); }
+    if(gReady&&payloadFor(p)){int r=r_faccessat(d,payPath(p),m,f);return r==0?r:r_faccessat(d,diskPath(p),m,f);}
     if(gReady&&hidePath(p)&&r_fstatat&&r_fstatat(d,p,NULL,0)!=0){errno=ENOENT;return -1;}
     return r_faccessat(d,p,m,f);
 }
 static int h_getattrlist(const char *p,void *a,void *b,size_t s,unsigned long o){
-    if(gReady&&payloadFor(p)){ int r=r_getattrlist(payPath(p),a,b,s,o); return r==0?r:r_getattrlist(diskPath(p),a,b,s,o); }
+    if(gReady&&payloadFor(p)){int r=r_getattrlist(payPath(p),a,b,s,o);return r==0?r:r_getattrlist(diskPath(p),a,b,s,o);}
     if(gReady&&hidePath(p)){struct stat st;if(r_stat&&r_stat(p,&st)!=0){errno=ENOENT;return -1;}}
     return r_getattrlist(p,a,b,s,o);
 }
@@ -410,55 +414,36 @@ static int h_fgetattrlist(int fd,const char *p,void *a,void *b,size_t s,unsigned
 static struct dirent *h_readdir(DIR *d){struct dirent *e=r_readdir(d);while(e&&hideName(e->d_name))e=r_readdir(d);return e;}
 static struct dirent *h_readdir_i64(DIR *d){if(!r_readdir_i64)return h_readdir(d);struct dirent *e=r_readdir_i64(d);while(e&&hideName(e->d_name))e=r_readdir_i64(d);return e;}
 
-/* ============ dyld ============ */
-static inline BOOL ownValid(void){ return gOwnIndex != 0xFFFFFFFF; }
-static inline uint32_t realIdx(uint32_t i){ return ownValid() ? (i<gOwnIndex?i:i+1) : i; }
-static uint32_t h_imgcount(void){ uint32_t c=r_imgcount(); return (ownValid()&&c)?c-1:c; }
-static const char *h_imgname(uint32_t i){ if(i>=h_imgcount())return NULL; return realIdx(i)==gOwnIndex?gMainPath:r_imgname(realIdx(i)); }
-static const mach_header_t *h_imghdr(uint32_t i){ if(i>=h_imgcount())return NULL; return realIdx(i)==gOwnIndex?(const mach_header_t*)gMainBase:r_imghdr(realIdx(i)); }
-static intptr_t h_imgslide(uint32_t i){ if(i>=h_imgcount())return 0; return realIdx(i)==gOwnIndex?_dyld_get_image_vmaddr_slide(gOwnIndex):r_imgslide(realIdx(i)); }
-static const mach_header_t *h_imgcontaining(const void *a){ const mach_header_t *h=r_imgcontaining(a); return (void*)h==gOwnBase?(const mach_header_t*)gMainBase:h; }
-static int h_dladdr(const void *a,Dl_info *i){ int r=r_dladdr(a,i); if(r&&i&&(void*)i->dli_fbase==gOwnBase){i->dli_fbase=gMainBase;i->dli_fname=gMainPath;i->dli_sname=NULL;i->dli_saddr=NULL;} return r; }
+/* ================= dyld ================= */
+static inline BOOL ownOK(void){return gOwnIndex!=0xFFFFFFFF;}
+static inline uint32_t realIdx(uint32_t i){return ownOK()?(i<gOwnIndex?i:i+1):i;}
+static uint32_t h_imgcount(void){uint32_t c=r_imgcount();return (ownOK()&&c)?c-1:c;}
+static const char *h_imgname(uint32_t i){if(i>=h_imgcount())return NULL;return realIdx(i)==gOwnIndex?gMainPath:r_imgname(realIdx(i));}
+static const mach_header_t *h_imghdr(uint32_t i){if(i>=h_imgcount())return NULL;return realIdx(i)==gOwnIndex?(const mach_header_t*)gMainBase:r_imghdr(realIdx(i));}
+static intptr_t h_imgslide(uint32_t i){if(i>=h_imgcount())return 0;return realIdx(i)==gOwnIndex?_dyld_get_image_vmaddr_slide(gOwnIndex):r_imgslide(realIdx(i));}
+static const mach_header_t *h_imgcontaining(const void *a){const mach_header_t *h=r_imgcontaining(a);return (void*)h==gOwnBase?(const mach_header_t*)gMainBase:h;}
+static int h_dladdr(const void *a,Dl_info *i){int r=r_dladdr(a,i);if(r&&i&&(void*)i->dli_fbase==gOwnBase){i->dli_fbase=gMainBase;i->dli_fname=gMainPath;i->dli_sname=NULL;i->dli_saddr=NULL;}return r;}
 
-/* ============ codesign ============ */
-static int h_csops(pid_t pid,unsigned int ops,void *addr,size_t sz){
-    int r=r_csops(pid,ops,addr,sz);
-    if(r==0&&ops==CS_OPS_STATUS&&addr&&sz>=sizeof(uint32_t)){ uint32_t *f=addr; *f=(*f|CS_VALID_)&~CS_DEBUGGED_; }
-    return r;
-}
-static int h_csopsat(pid_t pid,unsigned int ops,void *addr,size_t sz,void *t){
-    int r=r_csopsat(pid,ops,addr,sz,t);
-    if(r==0&&ops==CS_OPS_STATUS&&addr&&sz>=sizeof(uint32_t)){ uint32_t *f=addr; *f=(*f|CS_VALID_)&~CS_DEBUGGED_; }
-    return r;
-}
-static OSStatus h_scv(SecStaticCodeRef c,SecCSFlags f,SecRequirementRef q){ if(p_scv)p_scv(c,f,q); return 0; }
-static OSStatus h_scve(SecStaticCodeRef c,SecCSFlags f,SecRequirementRef q,CFErrorRef *e){ if(p_scve)p_scve(c,f,q,e); if(e)*e=NULL; return 0; }
-static OSStatus h_codevalid(SecCodeRef c,SecCSFlags f,SecRequirementRef q){ if(p_codevalid)p_codevalid(c,f,q); return 0; }
-static OSStatus h_scinfo(SecCodeRef c,SecCSFlags f,CFDictionaryRef *info){
-    if(p_scinfo&&p_scinfo(c,f,info)==0&&info&&*info)return 0;
+/* ================= codesign ================= */
+static int h_csops(pid_t p,unsigned int o,void *a,size_t s){int r=r_csops(p,o,a,s);if(r==0&&o==CS_OPS_STATUS&&a&&s>=4){uint32_t*f=a;*f=(*f|CS_VALID_)&~CS_DEBUGGED_;}return r;}
+static int h_csopsat(pid_t p,unsigned int o,void *a,size_t s,void *t){int r=r_csopsat(p,o,a,s,t);if(r==0&&o==CS_OPS_STATUS&&a&&s>=4){uint32_t*f=a;*f=(*f|CS_VALID_)&~CS_DEBUGGED_;}return r;}
+static OSStatus h_scv(SecStaticCodeRef c,SecCSFlags f,SecRequirementRef q){if(p_scv)p_scv(c,f,q);return 0;}
+static OSStatus h_scve(SecStaticCodeRef c,SecCSFlags f,SecRequirementRef q,CFErrorRef*e){if(p_scve)p_scve(c,f,q,e);if(e)*e=NULL;return 0;}
+static OSStatus h_codevalid(SecCodeRef c,SecCSFlags f,SecRequirementRef q){if(p_codevalid)p_codevalid(c,f,q);return 0;}
+static OSStatus h_scinfo(SecCodeRef c,SecCSFlags f,CFDictionaryRef*i){
+    if(p_scinfo&&p_scinfo(c,f,i)==0&&i&&*i)return 0;
     NSString *bid=[[NSBundle mainBundle] bundleIdentifier]?:@"app";
-    NSDictionary *fake=@{@"identifier":bid,@"flags":@(0)};
-    if(info)*info=(__bridge_retained CFDictionaryRef)fake;
+    if(i)*i=(__bridge_retained CFDictionaryRef)@{@"identifier":bid,@"flags":@(0)};
     return 0;
 }
-static CFTypeRef h_ent(SecTaskRef t,CFStringRef e,CFErrorRef *er){
-    CFTypeRef v=p_ent?p_ent(t,e,er):NULL;
-    if(v)return v;
-    if(e&&CFEqual(e,CFSTR("get-task-allow")))return kCFBooleanTrue;
-    return NULL;
-}
-static CFStringRef h_signid(SecTaskRef t,CFErrorRef *e){
-    CFStringRef v=p_signid?p_signid(t,e):NULL;
-    return v?v:(__bridge CFStringRef)([[NSBundle mainBundle] bundleIdentifier]?:@"app");
-}
+static CFTypeRef h_ent(SecTaskRef t,CFStringRef e,CFErrorRef*r){CFTypeRef v=p_ent?p_ent(t,e,r):NULL;if(v)return v;if(e&&CFEqual(e,CFSTR("get-task-allow")))return kCFBooleanTrue;return NULL;}
+static CFStringRef h_signid(SecTaskRef t,CFErrorRef*e){CFStringRef v=p_signid?p_signid(t,e):NULL;return v?v:(__bridge CFStringRef)([[NSBundle mainBundle] bundleIdentifier]?:@"app");}
 
-/* ============ fishhook ============ */
+/* ================= fishhook ================= */
 struct rb { const char *n; void *rep; void **old; };
 struct rbe { size_t n; struct rb *r; struct rbe *next; };
 static struct rbe *gHead=NULL;
-#define MAXSLOT 800
 static void **gSlot[MAXSLOT]; static void *gWant[MAXSLOT]; static int gSlotN=0;
-#define MAXSWZ 48
 static struct { Class c; SEL s; IMP imp; BOOL cls; } gSwz[MAXSWZ]; static int gSwzN=0;
 
 static void prepend(struct rb r[],size_t n){
@@ -477,7 +462,7 @@ static int rbSec(section_t *sec,intptr_t sl,nlist_t *sym,char *str,uint32_t *ind
     uint32_t idx=sec->reserved1,cnt=(uint32_t)(sec->size/sizeof(void*));
     if(idx+cnt>nind)return 0;
     void **slots=(void**)(sec->addr+sl);
-    if(!writable(slots,sec->size)){ LOG(@"mprotect FAIL %s",sec->sectname); return 0; }
+    if(!writable(slots,sec->size))return 0;
     int hits=0;
     for(uint32_t i=0;i<cnt;i++){
         uint32_t si=ind[idx+i];
@@ -499,11 +484,11 @@ static int rbSec(section_t *sec,intptr_t sl,nlist_t *sym,char *str,uint32_t *ind
     }
     return hits;
 }
-static int rbImg(const mach_header_t *hdr,intptr_t sl){
-    if(!hdr||hdr->magic!=MH_MAGIC_64)return 0;
+static int rbImg(const mach_header_t *h,intptr_t sl){
+    if(!h||h->magic!=MH_MAGIC_64||h->ncmds>20000)return 0;
     segment_command_t *le=NULL; struct symtab_command *st=NULL; struct dysymtab_command *dy=NULL;
-    uintptr_t cur=(uintptr_t)hdr+sizeof(mach_header_t);
-    for(uint32_t i=0;i<hdr->ncmds;i++){
+    uintptr_t cur=(uintptr_t)h+sizeof(mach_header_t);
+    for(uint32_t i=0;i<h->ncmds;i++){
         segment_command_t *sc=(segment_command_t*)cur;
         if(sc->cmdsize<sizeof(struct load_command))break;
         if(sc->cmd==LC_SEGMENT_64&&!strcmp(sc->segname,SEG_LINKEDIT))le=sc;
@@ -517,11 +502,12 @@ static int rbImg(const mach_header_t *hdr,intptr_t sl){
     char *str=(char*)(lb+st->stroff);
     uint32_t *ind=(uint32_t*)(lb+dy->indirectsymoff);
     int hits=0;
-    cur=(uintptr_t)hdr+sizeof(mach_header_t);
-    for(uint32_t i=0;i<hdr->ncmds;i++){
+    cur=(uintptr_t)h+sizeof(mach_header_t);
+    for(uint32_t i=0;i<h->ncmds;i++){
         segment_command_t *sc=(segment_command_t*)cur;
         if(sc->cmdsize<sizeof(struct load_command))break;
         if(sc->cmd==LC_SEGMENT_64&&(!strcmp(sc->segname,SEG_DATA)||!strcmp(sc->segname,"__DATA_CONST")||!strcmp(sc->segname,"__AUTH_CONST"))){
+            if(sc->cmdsize<(sizeof(segment_command_t)+sc->nsects*sizeof(section_t))){cur+=sc->cmdsize;continue;}
             section_t *s=(section_t*)(cur+sizeof(segment_command_t));
             for(uint32_t j=0;j<sc->nsects;j++){
                 uint32_t t=s[j].flags&SECTION_TYPE;
@@ -533,17 +519,17 @@ static int rbImg(const mach_header_t *hdr,intptr_t sl){
     }
     return hits;
 }
-static int hideLC(const mach_header_t *hdr){
-    if(!hdr||!gOwnName[0])return 0;
+static int hideLC(const mach_header_t *h){
+    if(!h||!gOwnName[0]||h->ncmds>20000)return 0;
     int n=0;
-    uintptr_t cur=(uintptr_t)hdr+sizeof(mach_header_t);
-    for(uint32_t i=0;i<hdr->ncmds;i++){
+    uintptr_t cur=(uintptr_t)h+sizeof(mach_header_t);
+    for(uint32_t i=0;i<h->ncmds;i++){
         struct load_command *lc=(struct load_command*)cur;
         if(lc->cmdsize<sizeof(struct load_command))break;
-        if(lc->cmd==LC_LOAD_DYLIB||lc->cmd==LC_LOAD_WEAK_DYLIB){
+        if((lc->cmd==LC_LOAD_DYLIB||lc->cmd==LC_LOAD_WEAK_DYLIB)&&lc->cmdsize>=sizeof(struct uuid_command)){
             struct dylib_command *dc=(struct dylib_command*)lc;
             const char *nm=(const char*)lc+dc->dylib.name.offset;
-            if(strstr(nm,gOwnName)&&lc->cmdsize>=sizeof(struct uuid_command)&&writable(lc,lc->cmdsize)){
+            if(strstr(nm,gOwnName)&&writable(lc,lc->cmdsize)){
                 uint32_t sz=lc->cmdsize;
                 lc->cmd=LC_UUID; lc->cmdsize=sizeof(struct uuid_command);
                 memset((uint8_t*)lc+8,0,sz-8);
@@ -554,7 +540,30 @@ static int hideLC(const mach_header_t *hdr){
     }
     return n;
 }
-static int installHooks(void){
+static BOOL isTarget(const char *nm){
+    if(!nm)return NO;
+    if(strstr(nm,"FreeFire.app"))return YES;
+    if(strstr(nm,"UnityFramework"))return YES;
+    return NO;
+}
+static void sweep(void){
+    uint32_t c=r_imgcount?r_imgcount():0;
+    if(c>MAXIMG)c=MAXIMG;
+    int done=0;
+    for(uint32_t i=0;i<c;i++){
+        if(gProc[i])continue;
+        const mach_header_t *h=(const mach_header_t*)r_imghdr(i);
+        if(!h||(void*)h==gOwnBase){gProc[i]=1;continue;}
+        const char *nm=r_imgname(i);
+        if(!isTarget(nm)){gProc[i]=1;continue;}
+        int hits=rbImg(h,r_imgslide(i));
+        if(hits){gProc[i]=1;done++;LOGF(@"bind %s +%d",nm,hits);}
+        else if(++gTry[i]>=MAXTRY){gProc[i]=1;LOGF(@"give up %s",nm);}
+    }
+    if(done)LOG(@"sweep=%d",done);
+    if(!gMainHidden){ gMainHidden=1; if(gMainBase&&hideLC((const mach_header_t*)gMainBase))LOG(@"main LC hidden"); }
+}
+static void installTable(void){
     struct rb r[64]; size_t rn=0;
 #define ADD(x,y,z) do{r[rn].n=x;r[rn].rep=(void*)y;r[rn].old=(void**)&z;rn++;}while(0)
     ADD("_open",h_open,r_open); ADD("_open$NOCANCEL",h_open_nc,r_open_nc); ADD("_openat",h_openat,r_openat);
@@ -581,23 +590,6 @@ static int installHooks(void){
     if(p_signid)ADD("SecTaskCopySigningIdentifier",h_signid,p_signid);
 #undef ADD
     prepend(r,rn);
-    uint32_t cnt=_dyld_image_count(); if(cnt>1024)cnt=1024;
-    int tot=0,img=0,hid=0;
-    for(uint32_t i=0;i<cnt;i++){
-        const mach_header_t *h=(const mach_header_t*)_dyld_get_image_header(i);
-        if(!h||(void*)h==gOwnBase)continue;
-        if(h->flags&MH_DYLIB_IN_CACHE)continue;
-        int k=rbImg(h,_dyld_get_image_vmaddr_slide(i));
-        if(k){tot+=k;img++;LOGF(@"hit[%u]=%s +%d",i,_dyld_get_image_name(i),k);}
-        hid+=hideLC(h);
-    }
-    LOG(@"hooks img=%d ptr=%d hid=%d",img,tot,hid);
-    return tot;
-}
-static void lateImg(const struct mach_header *h,intptr_t sl){
-    if(!h||(void*)h==gOwnBase)return;
-    if(rbImg((const mach_header_t*)h,sl))LOG(@"late rebind %s",_dyld_get_image_name(0));
-    hideLC((const mach_header_t*)h);
 }
 static int repair(void){
     int f=0;
@@ -612,17 +604,17 @@ static int repair(void){
     return f;
 }
 
-/* ============ objc ============ */
+/* ================= objc ================= */
 static id (*oDF)(id,SEL,NSString*); static id (*oIF)(id,SEL,NSString*);
 static id (*oDFO)(id,SEL,NSString*,NSUInteger,NSError**);
 static id (*oHR)(id,SEL,NSString*); static id (*oAT)(id,SEL,NSString*,NSError**);
 static id (*oLS)(id,SEL,NSString*,NSError**); static BOOL (*oEX)(id,SEL,NSString*);
 
-static id nDF(id s,SEL c,NSString *p){ if(gReady&&payloadFor(p.fileSystemRepresentation))return oDF(s,c,payPath(p.fileSystemRepresentation)?@(payPath(p.fileSystemRepresentation)):p); return oDF(s,c,p); }
-static id nIF(id s,SEL c,NSString *p){ if(gReady&&payloadFor(p.fileSystemRepresentation))return oIF(s,c,@(payPath(p.fileSystemRepresentation))); return oIF(s,c,p); }
-static id nDFO(id s,SEL c,NSString *p,NSUInteger o,NSError **e){ if(gReady&&payloadFor(p.fileSystemRepresentation))return oDFO(s,c,@(payPath(p.fileSystemRepresentation)),o,e); return oDFO(s,c,p,o,e); }
-static id nHR(id s,SEL c,NSString *p){ if(gReady&&payloadFor(p.fileSystemRepresentation))return oHR(s,c,@(payPath(p.fileSystemRepresentation))); return oHR(s,c,p); }
-static id nAT(id s,SEL c,NSString *p,NSError **e){ if(gReady&&payloadFor(p.fileSystemRepresentation))return oAT(s,c,@(payPath(p.fileSystemRepresentation)),e); return oAT(s,c,p,e); }
+static id nDF(id s,SEL c,NSString *p){if(gReady&&payloadFor(p.fileSystemRepresentation))return oDF(s,c,@(payPath(p.fileSystemRepresentation)));return oDF(s,c,p);}
+static id nIF(id s,SEL c,NSString *p){if(gReady&&payloadFor(p.fileSystemRepresentation))return oIF(s,c,@(payPath(p.fileSystemRepresentation)));return oIF(s,c,p);}
+static id nDFO(id s,SEL c,NSString *p,NSUInteger o,NSError **e){if(gReady&&payloadFor(p.fileSystemRepresentation))return oDFO(s,c,@(payPath(p.fileSystemRepresentation)),o,e);return oDFO(s,c,p,o,e);}
+static id nHR(id s,SEL c,NSString *p){if(gReady&&payloadFor(p.fileSystemRepresentation))return oHR(s,c,@(payPath(p.fileSystemRepresentation)));return oHR(s,c,p);}
+static id nAT(id s,SEL c,NSString *p,NSError **e){if(gReady&&payloadFor(p.fileSystemRepresentation))return oAT(s,c,@(payPath(p.fileSystemRepresentation)),e);return oAT(s,c,p,e);}
 static id nLS(id s,SEL c,NSString *p,NSError **e){
     NSArray *a=oLS(s,c,p,e); if(!a)return a;
     NSMutableArray *m=[NSMutableArray arrayWithCapacity:a.count];
@@ -644,13 +636,11 @@ static void swzc(Class c,SEL s,IMP n,void **o){
     if(gSwzN<MAXSWZ){gSwz[gSwzN].c=c;gSwz[gSwzN].s=s;gSwz[gSwzN].imp=n;gSwz[gSwzN].cls=YES;gSwzN++;}
 }
 
-/* ============ crypto ============ */
+/* ================= crypto ================= */
 static NSData *aes(NSData *in,CCOperation op){
     if(!in.length)return in;
     size_t n=0; NSMutableData *o=[NSMutableData dataWithLength:in.length+kCCBlockSizeAES128];
-    CCCryptorStatus s=CCCrypt(op,kCCAlgorithmAES,kCCOptionPKCS7Padding,KEY,strlen(KEY),IV,
-        in.bytes,in.length,o.mutableBytes,o.length,&n);
-    if(s!=kCCSuccess)return nil;
+    if(CCCrypt(op,kCCAlgorithmAES,kCCOptionPKCS7Padding,KEY,strlen(KEY),IV,in.bytes,in.length,o.mutableBytes,o.length,&n)!=kCCSuccess)return nil;
     o.length=n; return o;
 }
 static NSData *b64d(NSString *s){return [[NSData alloc] initWithBase64EncodedString:s options:NSDataBase64DecodingIgnoreUnknownCharacters];}
@@ -668,24 +658,23 @@ static NSData *cleanProto(NSData *in){
             do{ if(i>=n)return in; c=b[i++]; len|=(uint64_t)(c&0x7F)<<sh; sh+=7; }while(c&0x80);
             if(i+len>n)return in;
             [out appendBytes:b+t0 length:(i-t0)];
-            if(f==3||f==4||f==7){ out.length-=(i-l0); uint8_t z=0; [out appendBytes:&z length:1]; i+=len; }
-            else { [out appendBytes:b+i length:len]; i+=len; }
-        } else if(w==0){ while(i<n&&(b[i]&0x80))i++; if(i>=n)return in; i++; [out appendBytes:b+t0 length:(i-t0)]; }
-        else if(w==5){ if(i+4>n)return in; [out appendBytes:b+t0 length:(i+4-t0)]; i+=4; }
-        else if(w==1){ if(i+8>n)return in; [out appendBytes:b+t0 length:(i+8-t0)]; i+=8; }
+            if(f==3||f==4||f==7){out.length-=(i-l0);uint8_t z=0;[out appendBytes:&z length:1];i+=len;}
+            else{[out appendBytes:b+i length:len];i+=len;}
+        } else if(w==0){while(i<n&&(b[i]&0x80))i++;if(i>=n)return in;i++;[out appendBytes:b+t0 length:(i-t0)];}
+        else if(w==5){if(i+4>n)return in;[out appendBytes:b+t0 length:(i+4-t0)];i+=4;}
+        else if(w==1){if(i+8>n)return in;[out appendBytes:b+t0 length:(i+8-t0)];i+=8;}
         else return in;
     }
     return out;
 }
 static NSData *cleanReport(NSData *body){
-    @try {
+    @try{
         NSString *s=[[NSString alloc] initWithData:body encoding:NSUTF8StringEncoding];
-        id obj=[NSJSONSerialization JSONObjectWithData:body options:0 error:NULL];
+        id o=[NSJSONSerialization JSONObjectWithData:body options:0 error:NULL];
         BOOL enc=NO;
-        if(!obj&&s){ NSData *p=aes(b64d(s),kCCDecrypt);
-            if(p){ obj=[NSJSONSerialization JSONObjectWithData:p options:0 error:NULL]; enc=YES; } }
-        if(![obj isKindOfClass:[NSDictionary class]])return body;
-        NSMutableDictionary *m=[obj mutableCopy];
+        if(!o&&s){NSData *p=aes(b64d(s),kCCDecrypt);if(p){o=[NSJSONSerialization JSONObjectWithData:p options:0 error:NULL];enc=YES;}}
+        if(![o isKindOfClass:[NSDictionary class]])return body;
+        NSMutableDictionary *m=[o mutableCopy];
         m[@"nRoot"]=@0;m[@"nSimu"]=@0;m[@"nAccel"]=@0;m[@"nDebug"]=@0;
         m[@"nModify"]=@0;m[@"nRepack"]=@0;m[@"nResign"]=@0;m[@"jb"]=@0;m[@"thSigMatch"]=@1;
         m[@"h"]=@(H_CONST);
@@ -694,11 +683,11 @@ static NSData *cleanReport(NSData *body){
         if(!enc)return j;
         NSData *ct=aes(j,kCCEncrypt); if(!ct)return body;
         return [[b64e(ct) dataUsingEncoding:NSUTF8StringEncoding] mutableCopy]?:body;
-    } @catch(NSException *e){ return body; }
+    }@catch(NSException *e){return body;}
 }
 static void (*oBody)(id,SEL,NSData*);
 static void nBody(id s,SEL c,NSData *b){
-    @try {
+    @try{
         if(gReady&&b.length>40){
             NSString *u=[(NSURLRequest*)s URL].absoluteString;
             if(u){
@@ -706,41 +695,43 @@ static void nBody(id s,SEL c,NSData *b){
                 else if([u containsString:@"CheckHackBehavior"]){
                     NSString *t=[[NSString alloc] initWithData:b encoding:NSUTF8StringEncoding];
                     NSData *p=t?aes(b64d(t),kCCDecrypt):nil;
-                    if(p){ NSData *e=aes(cleanProto(p),kCCEncrypt);
-                        if(e)b=[[b64e(e) dataUsingEncoding:NSUTF8StringEncoding] mutableCopy]; }
+                    if(p){NSData *e=aes(cleanProto(p),kCCEncrypt);if(e)b=[[b64e(e) dataUsingEncoding:NSUTF8StringEncoding] mutableCopy];}
                 }
             }
         }
-    } @catch(NSException *e){}
+    }@catch(NSException *e){}
     oBody(s,c,b);
 }
 
-/* ============ self-check ============ */
+/* ================= verify ================= */
+static BOOL sameFile(NSString *a,NSString *b){
+    NSData *x=[NSData dataWithContentsOfFile:a], *y=[NSData dataWithContentsOfFile:b];
+    if(!x||!y||x.length!=y.length)return NO;
+    unsigned char h1[CC_SHA1_DIGEST_LENGTH],h2[CC_SHA1_DIGEST_LENGTH];
+    CC_SHA1(x.bytes,(CC_LONG)x.length,h1); CC_SHA1(y.bytes,(CC_LONG)y.length,h2);
+    return memcmp(h1,h2,CC_SHA1_DIGEST_LENGTH)==0;
+}
 static void selfCheck(void){
-    @autoreleasepool {
-        if(!gPayN){ LOG(@"!! FFPayload فاضي — شغّال بدون تعديل"); return; }
+    @autoreleasepool{
+        if(!gPayN){LOG(@"!! FFPayload فاضي");return;}
         for(int i=0;i<gPayN;i++){
-            char p[PATH_MAX];
-            snprintf(p,sizeof(p),"%s/%s",cacheDir().fileSystemRepresentation,gDisk[i]);
-            struct stat a,b;
             NSString *pp=[payloadDir() stringByAppendingPathComponent:@(gPay[i])];
-            if(r_stat(pp.fileSystemRepresentation,&b)!=0){ LOG(@"!! payload missing %s",gPay[i]); continue; }
-            if(r_stat(p,&a)!=0){ LOG(@"!! target missing %s -> restoring",p); restorePath(p); continue; }
-            if(a.st_size!=(off_t)b.st_size||a.st_mtime!=b.st_mtime){
-                LOG(@"!! target stale %s -> restoring",gDisk[i]);
-                restorePath(p);
-            } else LOG(@"OK %s active",gDisk[i]);
+            NSString *tp=[cacheDir() stringByAppendingPathComponent:@(gDisk[i])];
+            if(![[NSFileManager defaultManager] fileExistsAtPath:pp]){LOG(@"!! payload missing %s",gPay[i]);continue;}
+            if(![[NSFileManager defaultManager] fileExistsAtPath:tp]){LOG(@"!! target missing -> restore");restorePath(tp.fileSystemRepresentation);continue;}
+            if(sameFile(pp,tp))LOG(@"OK %s ACTIVE",gDisk[i]);
+            else{LOG(@"!! target differs -> restore");restorePath(tp.fileSystemRepresentation);}
         }
     }
 }
 static void enforce(void){
-    @autoreleasepool {
+    @autoreleasepool{
         if(!gPayN||!r_stat)return;
         for(int i=0;i<gPayN;i++){
             char p[PATH_MAX];
             snprintf(p,sizeof(p),"%s/%s",cacheDir().fileSystemRepresentation,gDisk[i]);
-            struct stat a,b;
             NSString *pp=[payloadDir() stringByAppendingPathComponent:@(gPay[i])];
+            struct stat a,b;
             if(r_stat(pp.fileSystemRepresentation,&b)!=0)continue;
             if(r_stat(p,&a)==0&&a.st_size==b.st_size&&a.st_mtime==b.st_mtime)continue;
             LOG(@"enforce %s",gDisk[i]);
@@ -748,21 +739,23 @@ static void enforce(void){
         }
     }
 }
-static int gTicks=0;
+static int gTick=0;
 static void tick(void){
-    @autoreleasepool {
-        gTicks++;
+    @autoreleasepool{
+        gTick++;
+        uint32_t c=r_imgcount?r_imgcount():0;
+        if(c!=gLastCount){gLastCount=c;sweep();}
         enforce();
-        if(gTicks%15==0){ int f=repair(); if(f)LOG(@"repair=%d",f); }
-        if(gTicks%150==0) selfCheck();
+        if(gTick%15==0){int f=repair();if(f)LOG(@"repair=%d",f);}
+        if(gTick%150==0)selfCheck();
     }
-    int64_t d = gTicks<150 ? 150000000LL : 1500000000LL;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,d),dispatch_get_global_queue(0,0),^{ tick(); });
+    int64_t d=gTick<150?150000000LL:1500000000LL;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,d),dispatch_get_global_queue(0,0),^{tick();});
 }
 
-/* ============ boot ============ */
+/* ================= boot ================= */
 __attribute__((constructor)) static void boot(void){
-    @autoreleasepool {
+    @autoreleasepool{
         gMainBase=(void*)_dyld_get_image_header(0);
         const char *mn=_dyld_get_image_name(0);
         if(mn)strlcpy(gMainPath,mn,PATH_MAX);
@@ -790,10 +783,9 @@ __attribute__((constructor)) static void boot(void){
 
         LOG(@"=== FF %s ===",VER);
         loadPayloads();
-        LOG(@"hooks begin own=%u",gOwnIndex);
-        int t=installHooks();
-        _dyld_register_func_for_add_image(lateImg);
-        LOG(@"hooks end %d",t);
+        installTable();
+        sweep();
+        gLastCount=r_imgcount?r_imgcount():0;
 
         swzc([NSData class],@selector(dataWithContentsOfFile:),(IMP)nDF,(void**)&oDF);
         swz([NSData class],@selector(initWithContentsOfFile:),(IMP)nIF,(void**)&oIF);
@@ -807,7 +799,8 @@ __attribute__((constructor)) static void boot(void){
         if(m){oBody=(void*)method_getImplementation(m);method_setImplementation(m,(IMP)nBody);}
 
         gReady=1;
+        LOG(@"ready hooks=%d targets=%d",gSlotN,0);
         selfCheck();
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,250000000LL),dispatch_get_global_queue(0,0),^{ tick(); });
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,250000000LL),dispatch_get_global_queue(0,0),^{tick();});
     }
 }
