@@ -1,6 +1,6 @@
 Package: com.you.ffdylib
 Name: FFDylib
-Version: 5.0
+Version: 6.0
 Architecture: iphoneos-arm64
 Description: FF payload + report cleaner
 Maintainer: you
