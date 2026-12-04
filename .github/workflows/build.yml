@@ -1,16 +1,55 @@
 name: deb
 on: [push, workflow_dispatch]
+
 jobs:
   b:
     runs-on: macos-latest
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+      HOMEBREW_NO_INSTALL_CLEANUP: 1
+
     steps:
       - uses: actions/checkout@v4
-      - run: xcrun -sdk iphoneos clang -arch arm64 -dynamiclib -fobjc-arc -miphoneos-version-min=15.0 -framework Foundation -o FFDylib.dylib main.m
-      - run: |
-          mkdir -p layout/DEBIAN layout/var/jb/usr/lib/TweakInject
-          cp FFDylib.dylib layout/var/jb/usr/lib/TweakInject/
-          cp FFDylib.plist layout/var/jb/usr/lib/TweakInject/
-          cp control layout/DEBIAN/control
-          dpkg-deb -b layout FFDylib.deb
+
+      - name: Install packaging tools
+        run: |
+          brew install dpkg ldid
+          which dpkg-deb
+          which ldid
+          dpkg-deb --version | head -1
+
+      - name: Build dylib
+        run: |
+          xcrun -sdk iphoneos clang \
+            -arch arm64 \
+            -dynamiclib \
+            -fobjc-arc \
+            -miphoneos-version-min=15.0 \
+            -framework Foundation \
+            -o FFDylib.dylib main.m
+          ldid -S FFDylib.dylib
+          file FFDylib.dylib
+
+      - name: Package deb
+        run: |
+          rm -rf layout
+          mkdir -p layout/DEBIAN
+          mkdir -p layout/var/jb/usr/lib/TweakInject
+          cp FFDylib.dylib  layout/var/jb/usr/lib/TweakInject/
+          cp FFDylib.plist  layout/var/jb/usr/lib/TweakInject/
+          cp control        layout/DEBIAN/control
+          chmod 0755 layout/var/jb/usr/lib/TweakInject/FFDylib.dylib
+          chmod 0644 layout/var/jb/usr/lib/TweakInject/FFDylib.plist
+          dpkg-deb --root-owner-group -b layout FFDylib.deb
+
+      - name: Verify deb
+        run: |
+          dpkg-deb -I FFDylib.deb
+          dpkg-deb -c FFDylib.deb
+          test -s FFDylib.deb
+
       - uses: actions/upload-artifact@v4
-        with: { name: deb, path: FFDylib.deb }
+        with:
+          name: deb
+          path: FFDylib.deb
+          if-no-files-found: error
