@@ -19,7 +19,7 @@
 #import <mach-o/loader.h>
 #import <mach-o/nlist.h>
 
-#define VER "5.0"
+#define VER "6.0"
 #define MAXPAY 8
 #define MAXFD  256
 #define MAXIMG 1400
@@ -57,7 +57,7 @@ static NSString *origDir(void){ return [home() stringByAppendingPathComponent:@"
 static NSString *logPath(void){ return [home() stringByAppendingPathComponent:@"Documents/ffdylib.log"]; }
 static NSString *flagPath(void){ return [home() stringByAppendingPathComponent:@"Documents/FFPayload/.verbose"]; }
 
-static volatile int gReady=0, gVerbose=0;
+static volatile int gReady=0, gVerbose=0, gInline=0;
 static __thread int inLog=0;
 static pthread_mutex_t gLock=PTHREAD_MUTEX_INITIALIZER;
 static long gSeq=0;
@@ -115,7 +115,7 @@ static inline BOOL hidePath(const char*p){
 static inline BOOL hideName(const char*n){if(!n)return NO;for(int i=0;kHideNames[i];i++)if(!strcmp(n,kHideNames[i]))return YES;return NO;}
 static inline const char *base(const char*p){const char*b=p?strrchr(p,'/'):NULL;return b?b+1:p;}
 
-/* ===== SHA1 spoof ===== */
+/* ===== بصمة صادقة ===== */
 static unsigned char *h_sha1(const void*d,CC_LONG n,unsigned char*md){
     unsigned char*r=r_sha1?r_sha1(d,n,md):md;
     if(n==63056&&md){memcpy(md,ORIG_SHA1,20);LOGF(@"SHA1 spoof");}
@@ -273,6 +273,7 @@ static OSStatus h_scinfo(SecCodeRef c,SecCSFlags f,CFDictionaryRef*i){
 static CFTypeRef h_ent(SecTaskRef t,CFStringRef e,CFErrorRef*r){CFTypeRef v=p_ent?p_ent(t,e,r):NULL;if(v)return v;if(e&&CFEqual(e,CFSTR("get-task-allow")))return kCFBooleanTrue;return NULL;}
 static CFStringRef h_signid(SecTaskRef t,CFErrorRef*e){CFStringRef v=p_signid?p_signid(t,e):NULL;return v?v:(__bridge CFStringRef)([[NSBundle mainBundle] bundleIdentifier]?:@"app");}
 
+/* ===== محرك fishhook (احتياط) ===== */
 struct rb{const char*n;void*rep;void**old;};
 struct rbe{size_t n;struct rb*r;struct rbe*next;};
 static struct rbe *gHead=NULL;
@@ -346,6 +347,7 @@ static void sweep(void){
         if(!h||(void*)h==gOwnBase){gProc[i]=1;continue;}
         const char*nm=r_imgname(i);
         if(!isTarget(nm)){gProc[i]=1;continue;}
+        if(gInline){gProc[i]=1;continue;}
         int hits=rbImg(h,r_imgslide(i));
         if(hits){gProc[i]=1;done++;LOGF(@"bind %s +%d",nm,hits);}
         else if(++gTry[i]>=MAXTRY){gProc[i]=1;LOGF(@"give up %s",nm);}
@@ -382,14 +384,69 @@ static void installTable(void){
 #undef ADD
     prepend(r,rn);
 }
+
+/* ===== محرك inline ===== */
+typedef void (*MSHF)(void*,void*,void**);
+static MSHF p_mshook=NULL;
+
+static int applyHooks(void){
+    p_mshook=(MSHF)dlsym(RTLD_DEFAULT,"MSHookFunction");
+    if(!p_mshook){ installTable(); LOG(@"mode=fishhook"); return 0; }
+    int n=0;
+#define H(s,f,o) do{ void*_p=REAL(s); if(_p){ p_mshook(_p,(void*)f,(void**)&o); n++; } }while(0)
+    H("open",h_open,r_open);
+    H("open$NOCANCEL",h_open_nc,r_open_nc);
+    H("openat",h_openat,r_openat);
+    H("open_dprotected_np",h_open_dp,r_open_dp);
+    H("fopen",h_fopen,r_fopen);
+    H("close",h_close,r_close);
+    H("unlink",h_unlink,r_unlink);
+    H("unlinkat",h_unlinkat,r_unlinkat);
+    H("rename",h_rename,r_rename);
+    H("renameat",h_renameat,r_renameat);
+    H("remove",h_remove,r_remove);
+    H("stat",h_stat,r_stat);
+    H("lstat",h_lstat,r_lstat);
+    H("fstatat",h_fstatat,r_fstatat);
+    H("fstat",h_fstat,r_fstat);
+    H("access",h_access,r_access);
+    H("faccessat",h_faccessat,r_faccessat);
+    H("getattrlist",h_getattrlist,r_getattrlist);
+    H("fgetattrlist",h_fgetattrlist,r_fgetattrlist);
+    H("readdir",h_readdir,r_readdir);
+    H("readdir$INODE64",h_readdir_i64,r_readdir_i64);
+    H("_dyld_image_count",h_imgcount,r_imgcount);
+    H("_dyld_get_image_name",h_imgname,r_imgname);
+    H("_dyld_get_image_header",h_imghdr,r_imghdr);
+    H("_dyld_get_image_vmaddr_slide",h_imgslide,r_imgslide);
+    H("_dyld_get_image_header_containing_address",h_imgcontaining,r_imgcontaining);
+    H("dladdr",h_dladdr,r_dladdr);
+    H("CC_SHA1",h_sha1,r_sha1);
+    H("CC_SHA1_Final",h_sha1f,r_sha1f);
+    H("csops",h_csops,r_csops);
+    H("csops_audittoken",h_csopsat,r_csopsat);
+    H("SecStaticCodeCheckValidity",h_scv,p_scv);
+    H("SecStaticCodeCheckValidityWithErrors",h_scve,p_scve);
+    H("SecCodeCheckValidity",h_codevalid,p_codevalid);
+    H("SecCodeCopySigningInformation",h_scinfo,p_scinfo);
+    H("SecTaskCopyValueForEntitlement",h_ent,p_ent);
+    H("SecTaskCopySigningIdentifier",h_signid,p_signid);
+#undef H
+    gInline=1;
+    LOG(@"mode=inline hooks=%d",n);
+    return n;
+}
 static int repair(void){
     int f=0;
-    for(int i=0;i<gSlotN;i++){if(!gSlot[i]||!gWant[i]||*gSlot[i]==gWant[i])continue;if(writable(gSlot[i],sizeof(void*))){*gSlot[i]=gWant[i];f++;}}
+    if(!gInline){
+        for(int i=0;i<gSlotN;i++){if(!gSlot[i]||!gWant[i]||*gSlot[i]==gWant[i])continue;if(writable(gSlot[i],sizeof(void*))){*gSlot[i]=gWant[i];f++;}}
+    }
     for(int i=0;i<gSwzN;i++){Method m=gSwz[i].cls?class_getClassMethod(gSwz[i].c,gSwz[i].s):class_getInstanceMethod(gSwz[i].c,gSwz[i].s);
         if(m&&method_getImplementation(m)!=gSwz[i].imp){method_setImplementation(m,gSwz[i].imp);f++;}}
     return f;
 }
 
+/* ===== swizzles ===== */
 static id (*oDF)(id,SEL,NSString*),(*oIF)(id,SEL,NSString*),(*oDFO)(id,SEL,NSString*,NSUInteger,NSError**),(*oHR)(id,SEL,NSString*),(*oAT)(id,SEL,NSString*,NSError**),(*oLS)(id,SEL,NSString*,NSError**);
 static BOOL (*oEX)(id,SEL,NSString*);
 static id nDF(id s,SEL c,NSString*p){if(gReady&&payloadFor(p.fileSystemRepresentation))return oDF(s,c,@(payPath(p.fileSystemRepresentation)));return oDF(s,c,p);}
@@ -402,6 +459,7 @@ static BOOL nEX(id s,SEL c,NSString*p){if(gReady&&hidePath(p.fileSystemRepresent
 static void swz(Class c,SEL s,IMP n,void**o){Method m=class_getInstanceMethod(c,s);if(!m)return;*o=(void*)method_getImplementation(m);method_setImplementation(m,n);if(gSwzN<MAXSWZ){gSwz[gSwzN].c=c;gSwz[gSwzN].s=s;gSwz[gSwzN].imp=n;gSwz[gSwzN].cls=NO;gSwzN++;}}
 static void swzc(Class c,SEL s,IMP n,void**o){Method m=class_getClassMethod(c,s);if(!m)return;*o=(void*)method_getImplementation(m);method_setImplementation(m,n);if(gSwzN<MAXSWZ){gSwz[gSwzN].c=c;gSwz[gSwzN].s=s;gSwz[gSwzN].imp=n;gSwz[gSwzN].cls=YES;gSwzN++;}}
 
+/* ===== crypto ===== */
 static NSData *aes(NSData*in,CCOperation op){
     if(!in.length)return in; size_t n=0;
     NSMutableData*o=[NSMutableData dataWithLength:in.length+kCCBlockSizeAES128];
@@ -461,6 +519,7 @@ static void nBody(id s,SEL c,NSData*b){
     }@catch(NSException*e){}
     oBody(s,c,b);
 }
+
 static void enforce(void){
     @autoreleasepool{
         if(!gPayN||!r_stat)return;
@@ -495,23 +554,14 @@ __attribute__((constructor)) static void boot(void){
         uint32_t c0=_dyld_image_count();
         for(uint32_t i=0;i<c0;i++)if((void*)_dyld_get_image_header(i)==gOwnBase){gOwnIndex=i;break;}
         if(me.dli_fname){const char*b=strrchr(me.dli_fname,'/');strlcpy(gOwnName,b?b+1:me.dli_fname,sizeof(gOwnName));}
-        r_open=REAL("open");r_open_nc=REAL("open$NOCANCEL");r_openat=REAL("openat");
-        r_fopen=REAL("fopen");r_close=REAL("close");
-        r_unlink=REAL("unlink");r_unlinkat=REAL("unlinkat");r_rename=REAL("rename");r_renameat=REAL("renameat");r_remove=REAL("remove");
-        r_stat=REAL("stat");r_lstat=REAL("lstat");r_fstatat=REAL("fstatat");r_fstat=REAL("fstat");
-        r_access=REAL("access");r_faccessat=REAL("faccessat");
-        r_getattrlist=REAL("getattrlist");r_fgetattrlist=REAL("fgetattrlist");
-        r_readdir=REAL("readdir");r_readdir_i64=REAL("readdir$INODE64");
-        r_imgcount=REAL("_dyld_image_count");r_imgname=REAL("_dyld_get_image_name");
-        r_imghdr=REAL("_dyld_get_image_header");r_imgslide=REAL("_dyld_get_image_vmaddr_slide");
-        r_imgcontaining=REAL("_dyld_get_image_header_containing_address");r_dladdr=REAL("dladdr");
         r_csops=ANY("csops");r_csopsat=ANY("csops_audittoken");
         p_scv=ANY("SecStaticCodeCheckValidity");p_scve=ANY("SecStaticCodeCheckValidityWithErrors");
         p_codevalid=ANY("SecCodeCheckValidity");p_scinfo=ANY("SecCodeCopySigningInformation");
         p_ent=ANY("SecTaskCopyValueForEntitlement");p_signid=ANY("SecTaskCopySigningIdentifier");
         LOG(@"=== FF %s ===",VER);
         loadPayloads();
-        installTable(); sweep(); gLastCount=r_imgcount?r_imgcount():0;
+        applyHooks();
+        sweep(); gLastCount=r_imgcount?r_imgcount():0;
         swzc([NSData class],@selector(dataWithContentsOfFile:),(IMP)nDF,(void**)&oDF);
         swz([NSData class],@selector(initWithContentsOfFile:),(IMP)nIF,(void**)&oIF);
         swzc([NSData class],@selector(dataWithContentsOfFile:options:error:),(IMP)nDFO,(void**)&oDFO);
@@ -521,7 +571,9 @@ __attribute__((constructor)) static void boot(void){
         swz([NSFileManager class],@selector(fileExistsAtPath:),(IMP)nEX,(void**)&oEX);
         Method m=class_getInstanceMethod(objc_getClass("NSMutableURLRequest"),@selector(setHTTPBody:));
         if(m){oBody=(void*)method_getImplementation(m);method_setImplementation(m,(IMP)nBody);}
-        gReady=1; LOG(@"ready slots=%d",gSlotN);
+        gReady=1; LOG(@"ready inline=%d slots=%d",gInline,gSlotN);
+        int64_t dl[]={20000000LL,60000000LL,150000000LL,400000000LL,900000000LL};
+        for(int i=0;i<5;i++)dispatch_after(dispatch_time(DISPATCH_TIME_NOW,dl[i]),dispatch_get_global_queue(0,0),^{sweep();});
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW,250000000LL),dispatch_get_global_queue(0,0),^{tick();});
     }
 }
